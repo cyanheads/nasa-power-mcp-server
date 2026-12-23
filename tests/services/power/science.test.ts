@@ -13,6 +13,8 @@ import {
 import { compareDatasets, summarizeBuckets } from '@/services/power/summarize.js';
 import {
   CompareRequestSchema,
+  isDate,
+  normalizeDate,
   ParameterDictionarySchema,
   PowerConfigurationSchema,
   PowerDatasetSchema,
@@ -49,10 +51,58 @@ const payload = (parameter: Record<string, Record<string, number | string>>) =>
   });
 
 describe('scientific contracts', () => {
-  it('advertises a Gregorian date shape without accepting impossible dates', () => {
+  it('advertises YYYY-MM-DD, YYYY-M-D and YYYYMMDD date shapes without accepting impossible dates', () => {
     const schema = z.toJSONSchema(PowerRequestSchema.options[1], { io: 'input' });
-    expect(schema.properties?.startDate).toMatchObject({ pattern: '^\\d{4}-\\d{2}-\\d{2}$' });
-    expect(() => request({ startDate: '2024-02-30' })).toThrow();
+    expect(schema.properties?.startDate).toMatchObject({
+      pattern: '^(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{8})$',
+    });
+    expect(normalizeDate('2025-6-1')).toBe('2025-06-01');
+    expect(normalizeDate('2025-06-01')).toBe('2025-06-01');
+    expect(normalizeDate('20250601')).toBe('2025-06-01');
+    expect(normalizeDate('2024-2-29')).toBe('2024-02-29');
+    expect(normalizeDate('20240229')).toBe('2024-02-29');
+    expect(isDate('2025-06-01')).toBe(true);
+    expect(isDate('2025-6-1')).toBe(false);
+    for (const valid of [
+      '2025-06-01',
+      '2025-6-1',
+      '2025-6-01',
+      '2025-06-1',
+      '20250601',
+      '2024-2-29',
+      '20240229',
+    ]) {
+      expect(request({ startDate: valid, endDate: valid })).toMatchObject({ startDate: valid });
+    }
+    for (const invalid of [
+      '2024-02-30',
+      '2025-2-30',
+      '2025-2-29',
+      '20250229',
+      '2025-13-1',
+      '2025-6-001',
+      '25-6-1',
+      '2025/6/1',
+      '20250001',
+    ]) {
+      const parsed = PowerRequestSchema.safeParse({
+        temporalResolution: 'daily',
+        latitude: 47,
+        longitude: -122,
+        startDate: invalid,
+        endDate: '2025-06-02',
+        selection: { mode: 'parameters', parameters: ['T2M'] },
+      });
+      expect(parsed.success, invalid).toBe(false);
+      if (!parsed.success) {
+        const messages = parsed.error.issues.map((issue) => issue.message);
+        expect(messages, invalid).toHaveLength(1);
+        expect(messages[0], invalid).toContain('YYYY-MM-DD');
+        expect(messages[0], invalid).toContain('YYYY-M-D');
+        expect(messages[0], invalid).toContain('YYYYMMDD');
+        expect(messages[0], invalid).not.toContain('\\d');
+      }
+    }
   });
   it.each(['T_ZONES', 'TM_ZONES'])(
     'retains numeric %s categories and excludes every arithmetic path',

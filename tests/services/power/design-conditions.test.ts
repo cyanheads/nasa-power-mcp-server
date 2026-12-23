@@ -11,6 +11,7 @@ type Payload = Record<string, unknown> & { metadata: Record<string, unknown> };
 const seattle = await fixture<Payload>('design-conditions-seattle-2020-2024.json');
 /** The full configured coverage, as an omitted-years call requests it; POWER fills its timezone. */
 const seattleCoverage = await fixture<Payload>('design-conditions-seattle-2001-2025.json');
+const dubai = await fixture<Payload>('design-conditions-dubai.json');
 const sparse = await fixture<Payload>('design-conditions-sparse.json');
 const configuration = await fixture<Payload>('design-conditions-configuration.json');
 const spanRejected = await fixture<Payload>('design-conditions-span-rejected.json');
@@ -425,6 +426,38 @@ describe('PowerService.designConditions', () => {
     expect([result.indicators, result.monthly]).toEqual([[], []]);
   });
 
+  it('turns empty-string scalar and monthly indicators into null while keeping other values', async () => {
+    const result = await conditions(
+      upstream(() => Response.json(dubai)),
+      {
+        startYear: 2001,
+        endYear: 2025,
+      },
+    );
+    expect(DesignConditionsSchema.parse(result)).toEqual(result);
+    expect([result.indicators.length, result.monthly.length]).toEqual([87, 38]);
+    const scalar = (code: string) => result.indicators.find((row) => row.code === code);
+    expect(scalar('CD_EN_004')).toMatchObject({
+      section: 'cooling_dehumidification_enthalpy',
+      units: 'kJ/kg',
+      value: null,
+    });
+    expect(scalar('CD_EN_010')?.value).toBeNull();
+    expect(scalar('CD_EN_020')?.value).toBeNull();
+    expect(scalar('CD_DB_004')?.value).toBe(dubai.CD_DB_004);
+    expect(scalar('CD_DB_996')?.value).toBe(dubai.CD_DB_996);
+
+    const withMonthlyEmpty = {
+      ...seattle,
+      CD_T2M_AVG: { ...(seattle.CD_T2M_AVG as Record<string, number>), '1': '', '7': '' },
+    };
+    const monthlyResult = await conditions(upstream(() => Response.json(withMonthlyEmpty)));
+    expect(DesignConditionsSchema.parse(monthlyResult)).toEqual(monthlyResult);
+    expect(monthlyResult.monthly.find((row) => row.code === 'CD_T2M_AVG')?.values).toEqual(
+      monthValues(seattle.CD_T2M_AVG).with(0, null).with(6, null),
+    );
+  });
+
   it('takes units, period and coordinates from the payload, not the request', async () => {
     /** The Seattle body reporting °F and no precipitation unit, for a period and cell not sent. */
     const payload = {
@@ -460,6 +493,9 @@ describe('PowerService.designConditions', () => {
 
   it.each([
     ['a text value', { ...seattle, CD_DB_996: 'n/a' }],
+    ['a whitespace-only scalar string', { ...seattle, CD_DB_996: ' ' }],
+    ['a non-empty monthly string', { ...seattle, CD_T2M_AVG: { 1: 'n/a' } }],
+    ['a whitespace-only monthly string', { ...seattle, CD_T2M_AVG: { 1: ' ' } }],
     [
       'a month outside 1-12',
       { ...seattle, CD_T2M_AVG: { ...(seattle.CD_T2M_AVG as object), 13: 1 } },

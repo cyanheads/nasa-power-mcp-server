@@ -1363,6 +1363,50 @@ describe('geographic HTTP contracts', () => {
       expect(new Set(rows.map(identity)).size).toBe(3 * 366);
     });
 
+    it('normalizes YYYY-M-D and YYYYMMDD dates on nasa_power_get_region and nasa_power_compare_locations', async () => {
+      offline(['T2M']);
+      const regionResult = await settle(
+        runRaw(getRegionTool, {
+          ...region,
+          startDate: '2024-1-1',
+          endDate: '20240102',
+        }),
+      );
+      expect(regionResult.isError).not.toBe(true);
+      expect(regionResult.structuredContent).toMatchObject({
+        request: { startDate: '2024-01-01', endDate: '2024-01-02' },
+      });
+      expect(text(regionResult)).toContain('2024-01-01');
+      expect(text(regionResult)).toContain('2024-01-02');
+
+      const compareResult = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'daily',
+          startDate: '20240101',
+          endDate: '2024-1-2',
+          locations: locations.slice(0, 2),
+          selection,
+        }),
+      );
+      expect(compareResult.isError).not.toBe(true);
+      expect(compareResult.structuredContent).toMatchObject({
+        request: { startDate: '2024-01-01', endDate: '2024-01-02' },
+      });
+      expect(text(compareResult)).toContain('2024-01-01');
+      expect(text(compareResult)).toContain('2024-01-02');
+
+      const reversedCompare = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'hourly',
+          startDate: '2024-10-1',
+          endDate: '2024-2-9',
+          locations: locations.slice(0, 2),
+          selection,
+        }),
+      );
+      failure(reversedCompare, 'invalid_window');
+    });
+
     it('splits a wide ten-site climatology comparison into site groups of at least two', async () => {
       const codes = Array.from({ length: 6 }, (_, i) => `P${i}`);
       offline(codes);

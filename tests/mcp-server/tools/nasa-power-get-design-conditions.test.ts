@@ -15,6 +15,7 @@ import { markdownText } from '../../markdown-text.js';
 
 type Payload = Record<string, unknown> & { metadata: object; messages?: string[] };
 const seattle = await fixture<Payload>('design-conditions-seattle-2020-2024.json');
+const dubai = await fixture<Payload>('design-conditions-dubai.json');
 const sparse = await fixture<Payload>('design-conditions-sparse.json');
 const spanRejected = await fixture<Payload>('design-conditions-span-rejected.json');
 
@@ -219,6 +220,22 @@ describe('nasa_power_get_design_conditions', () => {
     expect([data.indicators, data.monthly]).toEqual([[], []]);
     expect(decoded).toContain('indicators: []');
     expect(decoded).toContain('monthly: []');
+  });
+
+  it('returns null for empty-string indicators from Dubai while preserving all other values on both surfaces', async () => {
+    serve(() => Response.json(dubai));
+    const result = await call({ latitude: 25.27, longitude: 55.3, startYear: 2001, endYear: 2025 });
+    expect(result.isError).not.toBe(true);
+    const { data, decoded } = expectParity(result);
+    expect([data.indicators.length, data.monthly.length]).toEqual([87, 38]);
+    for (const code of ['CD_EN_004', 'CD_EN_010', 'CD_EN_020'])
+      expect(data.indicators.find((entry) => entry.code === code)?.value).toBeNull();
+    expect(data.indicators.find((entry) => entry.code === 'CD_DB_004')?.value).toBe(
+      dubai.CD_DB_004,
+    );
+    expect(decoded).toContain(
+      '[CD_EN_004, cooling_dehumidification_enthalpy, Enthalpy, 0.4%, kJ/kg, null]',
+    );
   });
 
   it('surfaces a NASA rejection as upstream_rejected with its messages', async () => {

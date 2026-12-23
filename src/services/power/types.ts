@@ -5,12 +5,7 @@ import { type Preset, WIND_SURFACES } from './presets.js';
 
 /** JSON-compatible metadata preserves unfamiliar upstream fields. */
 export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
   z.union([
     z.null(),
@@ -78,19 +73,64 @@ const hourlySelection = z
   .describe('Hourly parameter selection; at most 15 effective codes including PSC/WSC corrections');
 const latitude = z.number().min(-90).max(90).describe('Latitude in degrees north');
 const longitude = z.number().min(-180).max(180).describe('Longitude in degrees east');
-/** Validate real Gregorian dates without manufacturing timestamps. */
-export function isDate(value: string): boolean {
-  return (
-    /^\d{4}-\d{2}-\d{2}$/.test(value) &&
-    Number.isFinite(Date.parse(value)) &&
-    new Date(value).toISOString().slice(0, 10) === value
-  );
+const DATE_PATTERN = /^(?:\d{4}-\d{1,2}-\d{1,2}|\d{8})$/;
+const DATE_FORMAT_MESSAGE =
+  'Expected a real Gregorian date in YYYY-MM-DD, YYYY-M-D or YYYYMMDD format (for example, 2025-06-01, 2025-6-1 or 20250601)';
+
+/** Normalize YYYY-MM-DD, YYYY-M-D or YYYYMMDD to padded YYYY-MM-DD, or undefined if not a real Gregorian date. */
+export function normalizeDate(value: string): string | undefined {
+  let year: number;
+  let month: number;
+  let day: number;
+  if (/^\d{8}$/.test(value)) {
+    year = Number(value.slice(0, 4));
+    month = Number(value.slice(4, 6));
+    day = Number(value.slice(6, 8));
+  } else if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(value)) {
+    const [y, m, d] = value.split('-');
+    year = Number(y);
+    month = Number(m);
+    day = Number(d);
+  } else {
+    return undefined;
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined;
+  const candidate = new Date(0);
+  candidate.setUTCFullYear(year, month - 1, day);
+  if (
+    candidate.getUTCFullYear() !== year ||
+    candidate.getUTCMonth() !== month - 1 ||
+    candidate.getUTCDate() !== day
+  )
+    return undefined;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
+
+/** Validate real padded Gregorian YYYY-MM-DD dates without manufacturing timestamps. */
+export function isDate(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && normalizeDate(value) === value;
+}
+
+/** Normalize date-window fields (`startDate`, `endDate`) to padded `YYYY-MM-DD` when present. */
+export function normalizeDateWindow<T extends { temporalResolution: Resolution }>(request: T): T {
+  if (request.temporalResolution !== 'hourly' && request.temporalResolution !== 'daily')
+    return request;
+  const dated = request as T & { startDate: string; endDate: string };
+  return {
+    ...dated,
+    startDate: normalizeDate(dated.startDate) ?? dated.startDate,
+    endDate: normalizeDate(dated.endDate) ?? dated.endDate,
+  };
+}
+
 const date = z
   .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .refine(isDate, 'Expected a real Gregorian YYYY-MM-DD date')
-  .describe('Inclusive Gregorian date in YYYY-MM-DD format');
+  .regex(DATE_PATTERN, DATE_FORMAT_MESSAGE)
+  .refine(
+    (value) => !DATE_PATTERN.test(value) || normalizeDate(value) !== undefined,
+    DATE_FORMAT_MESSAGE,
+  )
+  .describe('Inclusive Gregorian date in YYYY-MM-DD, YYYY-M-D or YYYYMMDD format');
 const year = z.number().int().min(1981).max(9999).describe('Calendar year');
 const common = {
   community: CommunitySchema.default('RE'),
@@ -624,7 +664,8 @@ export const DESIGN_MONTH_KEYS = [
   '11',
   '12',
 ] as const;
-/** Indicators point body: numeric scalars and `{"1".."12"}` month objects beside `metadata`. */
+/** Indicators point body: numeric scalars (or `""` when uncomputed) and `{"1".."12"}` month objects beside `metadata`. */
+const DesignConditionValueSchema = z.union([z.number(), z.literal('')]);
 export const DesignConditionsPayloadSchema = z
   .object({
     metadata: z
@@ -640,7 +681,12 @@ export const DesignConditionsPayloadSchema = z
       })
       .catchall(JsonValueSchema),
   })
-  .catchall(z.union([z.number(), z.partialRecord(z.enum(DESIGN_MONTH_KEYS), z.number())]));
+  .catchall(
+    z.union([
+      DesignConditionValueSchema,
+      z.partialRecord(z.enum(DESIGN_MONTH_KEYS), DesignConditionValueSchema),
+    ]),
+  );
 export type DesignConditionsPayload = z.infer<typeof DesignConditionsPayloadSchema>;
 /** Section headings of POWER's Climatic Design Conditions report. */
 export const DesignConditionSectionSchema = z

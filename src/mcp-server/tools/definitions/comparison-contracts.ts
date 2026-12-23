@@ -14,6 +14,7 @@ import {
   describePowerError,
   getPowerService,
   NormalizedCompareRequestSchema,
+  normalizeDateWindow,
   type ObservationRow,
   ObservationRowSchema,
   type ParameterMetadata,
@@ -152,17 +153,20 @@ export function presentComparison(
   canvasId: string | undefined,
   ctx: Context,
 ) {
-  if (request.selection.mode === 'parameters')
-    request.selection.parameters = [...new Set(request.selection.parameters)];
-  if (request.windSurface === 'airport_ice' || request.windSurface === 'airport ice')
-    request.windSurface = 'airportice';
+  const normalized = normalizeDateWindow(request);
+  if (normalized.selection.mode === 'parameters')
+    normalized.selection.parameters = [...new Set(normalized.selection.parameters)];
+  if (normalized.windSurface === 'airport_ice' || normalized.windSurface === 'airport ice')
+    normalized.windSurface = 'airportice';
   const { comparedLocations } = POWER_LIMITS;
   const count =
-    request.locations.length === comparedLocations + 1 ? comparedLocations - 1 : comparedLocations;
-  const compared = { ...request, locations: request.locations.slice(0, count) };
-  const deferredLocations = request.locations.slice(count);
+    normalized.locations.length === comparedLocations + 1
+      ? comparedLocations - 1
+      : comparedLocations;
+  const compared = { ...normalized, locations: normalized.locations.slice(0, count) };
+  const deferredLocations = normalized.locations.slice(count);
   const notice = deferredLocations.length
-    ? `Input locations ${count + 1}–${request.locations.length} were not compared: one call compares at most ${comparedLocations} and leaves at least two for the next. Send deferredLocations as locations in a second call with every other argument unchanged, and pass the canvas_id this response returned, if any, to keep both calls' tables on one canvas. That call numbers its sites from location_1, so match sites across calls by label; sort order and possibleSharedGridCell cover only one call's sites.`
+    ? `Input locations ${count + 1}–${normalized.locations.length} were not compared: one call compares at most ${comparedLocations} and leaves at least two for the next. Send deferredLocations as locations in a second call with every other argument unchanged, and pass the canvas_id this response returned, if any, to keep both calls' tables on one canvas. That call numbers its sites from location_1, so match sites across calls by label; sort order and possibleSharedGridCell cover only one call's sites.`
     : undefined;
   const canvas = getCanvasService();
   return canvas.withProducer(estimateComparisonBytes(compared), ctx, async (producerCtx, lease) => {

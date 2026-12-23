@@ -229,9 +229,9 @@ type DesignConditionsAccess = {
   dataSources?: string;
 };
 
-/** A reported number, or null for POWER's fill value or an absent one. */
-const known = (value: number | null | undefined): number | null =>
-  value === undefined || value === null || value === FILL_VALUE ? null : value;
+/** A reported number, or null for POWER's fill value, an empty string or an absent value. */
+const known = (value: number | '' | null | undefined): number | null =>
+  value === undefined || value === null || value === '' || value === FILL_VALUE ? null : value;
 
 /**
  * Label every returned key from the table: scalars into `indicators`, month objects into `monthly`
@@ -258,7 +258,8 @@ export function normalizeDesignConditions(
   for (const code of [...KEYS.keys(), ...[...series.keys()].filter((key) => !KEYS.has(key))]) {
     const value = series.get(code);
     if (value === undefined) continue;
-    if (typeof value === 'number') indicators.push({ ...describe(code), value: known(value) });
+    if (typeof value === 'number' || value === '')
+      indicators.push({ ...describe(code), value: known(value) });
     else
       monthly.push({
         ...describe(code),

@@ -36,7 +36,17 @@ describe('producer estimates from the request', () => {
 
   it.each([
     ['daily, 31 days, one code', { startDate: '2024-01-01', endDate: '2024-01-31' }, 96_800],
+    [
+      'daily, 31 days, unpadded and compact dates',
+      { startDate: '2024-1-1', endDate: '20240131' },
+      96_800,
+    ],
     ['daily across a leap day', { startDate: '2024-02-28', endDate: '2024-03-01' }, 83_360],
+    [
+      'daily across a leap day, compact and unpadded',
+      { startDate: '20240228', endDate: '2024-3-1' },
+      83_360,
+    ],
     [
       'daily with siteElevation adding PSC',
       { startDate: '2024-01-01', endDate: '2024-01-31', siteElevation: 50 },

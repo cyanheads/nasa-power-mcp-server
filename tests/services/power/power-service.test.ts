@@ -120,6 +120,7 @@ describe('PowerService HTTP contract', () => {
   });
   it.each([
     ['hourly', { startDate: '2024-01-01', endDate: '2024-01-02' }, 'start=20240101&end=20240102'],
+    ['hourly', { startDate: '2024-1-1', endDate: '20240102' }, 'start=20240101&end=20240102'],
     [
       'monthly',
       { startDate: undefined, endDate: undefined, startYear: 2024, endYear: 2024 },
@@ -142,6 +143,40 @@ describe('PowerService HTTP contract', () => {
     expect(url).toContain(`/api/temporal/${resolution}/point?`);
     if (query) expect(url).toContain(query);
     else expect(new URL(url).searchParams.has('start')).toBe(false);
+  });
+  it('normalizes YYYY-M-D and YYYYMMDD to YYYY-MM-DD with identical upstream URLs, cache hits, and reversed checks', async () => {
+    const fetcher = vi.fn<typeof fetch>(async (url) => respond(url));
+    const instance = service(fetcher);
+    const ctx = createMockContext();
+    const firstPromise = instance.point(daily({ startDate: '1982-1-1', endDate: '19820102' }), ctx);
+    await vi.advanceTimersByTimeAsync(5000);
+    const first = await firstPromise;
+    expect(first.request).toMatchObject({ startDate: '1982-01-01', endDate: '1982-01-02' });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(String(fetcher.mock.calls[2]?.[0])).toContain('start=19820101&end=19820102');
+
+    for (const variant of [
+      { startDate: '1982-01-01', endDate: '1982-01-02' },
+      { startDate: '19820101', endDate: '1982-1-2' },
+      { startDate: '19820101', endDate: '19820102' },
+    ]) {
+      const hit = await instance.point(daily(variant), ctx);
+      expect(hit.request).toMatchObject({ startDate: '1982-01-01', endDate: '1982-01-02' });
+      expect(hit.metadata.cacheHit).toBe(true);
+    }
+    expect(fetcher).toHaveBeenCalledTimes(3);
+
+    for (const reversed of [
+      { startDate: '2025-10-1', endDate: '2025-2-9' },
+      { startDate: '20250605', endDate: '2025-6-1' },
+      { temporalResolution: 'hourly', startDate: '2025-6-2', endDate: '20250601' },
+    ]) {
+      await expect(instance.point(daily(reversed), ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_window' },
+      });
+    }
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
   it('uses regional endpoint and hyphenated bounds', async () => {
     const fetcher = vi.fn<typeof fetch>(async (url) =>

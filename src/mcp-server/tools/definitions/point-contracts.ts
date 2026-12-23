@@ -6,6 +6,7 @@ import { estimatePointBytes } from '@/services/canvas/producer-estimate.js';
 import {
   DatasetHandleSchema,
   getPowerService,
+  normalizeDateWindow,
   PowerDatasetSchema,
   type PowerRequest,
 } from '@/services/power/index.js';
@@ -33,8 +34,9 @@ export function presentPoint(
   ctx: Context,
   sourceTool: string,
 ) {
+  const normalized = normalizeDateWindow(request);
   const canvas = getCanvasService();
-  return canvas.withProducer(estimatePointBytes(request), ctx, async (producerCtx, lease) => {
+  return canvas.withProducer(estimatePointBytes(normalized), ctx, async (producerCtx, lease) => {
     const power = getPowerService();
     const budget = power.createCallBudget(producerCtx, false, {
       deadlineMs: lease.remainingMs(),
@@ -42,7 +44,7 @@ export function presentPoint(
     });
     const callCtx = { ...producerCtx, signal: budget.signal };
     return canvas.presentPoint(
-      await power.point(request, callCtx, budget),
+      await power.point(normalized, callCtx, budget),
       canvasId,
       callCtx,
       sourceTool,

@@ -1,13 +1,14 @@
 /** @fileoverview Observation, grid-cell and fixed-season arithmetic summaries. @module services/power/summarize */
 import type { MissingProvenance } from './normalize.js';
-import type {
-  BucketSummary,
-  CellSummary,
-  NumericSummary,
-  ObservationRow,
-  ParameterMetadata,
-  PowerDataset,
-  PowerRequest,
+import {
+  type BucketSummary,
+  type CellSummary,
+  type NumericSummary,
+  normalizeDate,
+  type ObservationRow,
+  type ParameterMetadata,
+  type PowerDataset,
+  type PowerRequest,
 } from './types.js';
 
 function stats(values: number[]) {
@@ -94,7 +95,10 @@ function windowBounds(request: PowerRequest): [number, number] | null {
   if (request.temporalResolution === 'climatology') return null;
   if (request.temporalResolution === 'monthly')
     return [Date.UTC(request.startYear, 0, 1), Date.UTC(request.endYear + 1, 0, 1)];
-  return [Date.parse(request.startDate), Date.parse(request.endDate) + dayMs];
+  return [
+    Date.parse(normalizeDate(request.startDate) ?? request.startDate),
+    Date.parse(normalizeDate(request.endDate) ?? request.endDate) + dayMs,
+  ];
 }
 /** Annual/season means disclose full-calendar expectations and clipped windows. */
 export function summarizeBuckets(dataset: PowerDataset, locationId: string): BucketSummary[] {

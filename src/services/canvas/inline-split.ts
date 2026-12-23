@@ -1,6 +1,6 @@
 /** @fileoverview Inline-sized request splits for oversized results when no analytical workspace exists. @module services/canvas/inline-split */
 import { requestedParameters } from '../power/normalize.js';
-import type { ObservationRow, PowerDataset } from '../power/types.js';
+import { normalizeDate, type ObservationRow, type PowerDataset } from '../power/types.js';
 
 /**
  * Per-call request changes that each fit inline, and the most rows one inline call of this shape
@@ -49,10 +49,10 @@ export type RegionShape = {
 function windowUnits(request: WindowRequest) {
   const resolution = request.temporalResolution;
   if (resolution === 'hourly' || resolution === 'daily') {
-    const start = Date.parse(request.startDate ?? '');
-    const days = Array.from(
-      { length: Math.floor((Date.parse(request.endDate ?? '') - start) / DAY_MS) + 1 },
-      (_, index) => new Date(start + index * DAY_MS).toISOString().slice(0, 10),
+    const start = Date.parse(normalizeDate(request.startDate ?? '') ?? request.startDate ?? '');
+    const end = Date.parse(normalizeDate(request.endDate ?? '') ?? request.endDate ?? '');
+    const days = Array.from({ length: Math.floor((end - start) / DAY_MS) + 1 }, (_, index) =>
+      new Date(start + index * DAY_MS).toISOString().slice(0, 10),
     );
     const index = new Map(days.map((day, position) => [day.replaceAll('-', ''), position]));
     const unitOf = (key: string) => {

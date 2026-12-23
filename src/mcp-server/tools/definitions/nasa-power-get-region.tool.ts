@@ -8,6 +8,7 @@ import { estimateRegionBytes } from '@/services/canvas/producer-estimate.js';
 import {
   DatasetHandleSchema,
   getPowerService,
+  normalizeDateWindow,
   RECOVERIES,
   RegionalDatasetSchema,
   RegionRequestSchema,
@@ -153,8 +154,9 @@ export const getRegionTool = tool('nasa_power_get_region', {
   ],
   handler(input, ctx) {
     const { canvas_id, ...request } = input;
+    const normalized = normalizeDateWindow(request);
     const canvas = getCanvasService();
-    return canvas.withProducer(estimateRegionBytes(request), ctx, async (producerCtx, lease) => {
+    return canvas.withProducer(estimateRegionBytes(normalized), ctx, async (producerCtx, lease) => {
       const power = getPowerService();
       const budget = power.createCallBudget(producerCtx, false, {
         deadlineMs: lease.remainingMs(),
@@ -162,7 +164,7 @@ export const getRegionTool = tool('nasa_power_get_region', {
       });
       const callCtx = { ...producerCtx, signal: budget.signal };
       return canvas.presentRegion(
-        await power.region(request, callCtx, budget),
+        await power.region(normalized, callCtx, budget),
         canvas_id,
         callCtx,
         'nasa_power_get_region',

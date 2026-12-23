@@ -2,7 +2,13 @@
 import { POWER_LIMITS } from '@/config/server-config.js';
 import { requestedParameters } from '../power/normalize.js';
 import { aliasMembership } from '../power/presets.js';
-import type { CompareRequest, PowerRequest, RegionRequest, Resolution } from '../power/types.js';
+import {
+  type CompareRequest,
+  normalizeDate,
+  type PowerRequest,
+  type RegionRequest,
+  type Resolution,
+} from '../power/types.js';
 
 /** Today's fixed worst case per producer kind: decoded bodies plus normalized rows. */
 export const PRODUCER_CAP_BYTES = {
@@ -25,11 +31,9 @@ function periods(window: Window): number {
   if (window.temporalResolution === 'climatology') return 13;
   if (window.temporalResolution === 'monthly')
     return 13 * Math.max(1, (window.endYear ?? 0) - (window.startYear ?? 0) + 1);
-  const days = Math.max(
-    1,
-    Math.floor((Date.parse(window.endDate ?? '') - Date.parse(window.startDate ?? '')) / DAY_MS) +
-      1,
-  );
+  const start = Date.parse(normalizeDate(window.startDate ?? '') ?? window.startDate ?? '');
+  const end = Date.parse(normalizeDate(window.endDate ?? '') ?? window.endDate ?? '');
+  const days = Math.max(1, Math.floor((end - start) / DAY_MS) + 1);
   return window.temporalResolution === 'hourly' ? days * 24 : days;
 }
 

@@ -31,6 +31,7 @@ import {
   type DesignConditionsRequest,
   DesignConditionsRequestSchema,
   IndicatorsConfigurationSchema,
+  normalizeDateWindow,
   type ParameterDictionary,
   ParameterDictionarySchema,
   type PowerConfiguration,
@@ -549,9 +550,11 @@ export class PowerService {
     budget = this.createCallBudget(ctx),
   ): Promise<void> {
     await this.prepare(
-      'latitude' in request
-        ? PowerRequestSchema.parse(request)
-        : RegionRequestSchema.parse(request),
+      normalizeDateWindow(
+        'latitude' in request
+          ? PowerRequestSchema.parse(request)
+          : RegionRequestSchema.parse(request),
+      ),
       ctx,
       budget,
     );
@@ -720,7 +723,7 @@ export class PowerService {
     ctx: Context,
     budget = this.createCallBudget(ctx),
   ): Promise<PowerDataset> {
-    const request = PowerRequestSchema.parse(input);
+    const request = normalizeDateWindow(PowerRequestSchema.parse(input));
     if (request.windSurface === 'airport_ice' || request.windSurface === 'airport ice')
       request.windSurface = 'airportice';
     if (request.selection.mode === 'parameters')
@@ -756,7 +759,7 @@ export class PowerService {
           },
         },
       );
-    const request = RegionRequestSchema.parse(input);
+    const request = normalizeDateWindow(RegionRequestSchema.parse(input));
     const codes = await this.prepare(request, ctx, budget);
     const url = this.url(request, codes);
     const result = await this.load(url, RegionPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs);
