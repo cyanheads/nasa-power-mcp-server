@@ -1023,7 +1023,7 @@ describe('point tool consumption contracts', () => {
   });
 
   it('refuses a small call still waiting behind a stalled worst-case comparison with producer_capacity_exhausted before it reaches NASA', async () => {
-    fetcher.mockImplementation(
+    const stalled = vi.fn<typeof fetch>(
       async (_url, options) =>
         new Promise<Response>((_resolve, reject) => {
           options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), {
@@ -1031,6 +1031,11 @@ describe('point tool consumption contracts', () => {
           });
         }),
     );
+    source.dispose();
+    source = initPowerService({
+      fetch: stalled,
+      config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+    });
     /** Two sites, every hour since 2001, the 15-code hourly maximum: capped at the whole tenant budget. */
     const worst = runToolContract(compareLocationsTool, {
       temporalResolution: 'hourly',
@@ -1053,7 +1058,7 @@ describe('point tool consumption contracts', () => {
     expect(refused.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.RateLimited, data: { retryable: true } },
     });
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(stalled).toHaveBeenCalledTimes(1);
     source.dispose();
     await worst;
   });
@@ -1276,7 +1281,7 @@ describe('point tool consumption contracts', () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
       topic,
-      verifiedOn: '2026-11-23',
+      verifiedOn: '2026-12-23',
       entries: expect.any(Array),
     });
     const data = result.structuredContent as {
@@ -1292,5 +1297,60 @@ describe('point tool consumption contracts', () => {
       '[https://power.larc.nasa.gov/docs/services/api/](<https://power.larc.nasa.gov/docs/services/api/>)',
     );
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('documents HY omission in communities guidance while keeping HY rejected by CommunitySchema', async () => {
+    const refResult = await runToolContract(listReferenceTool, { topic: 'communities' });
+    expect(refResult.isError).not.toBe(true);
+    const data = refResult.structuredContent as {
+      entries: { code: string }[];
+      guidance: string[];
+    };
+    expect(data.entries.map((entry) => entry.code)).toEqual(['RE', 'SB', 'AG']);
+    expect(
+      data.guidance.some(
+        (line) => line.includes('HY') && line.includes('AG') && line.includes('SB'),
+      ),
+    ).toBe(true);
+    expect(text(refResult)).toContain('HY');
+
+    const rejected = await runRaw(searchParametersTool, {
+      community: 'HY',
+      temporalResolution: 'daily',
+    });
+    expect(rejected.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('accepts YYYY-M-D and YYYYMMDD dates on nasa_power_get_timeseries and normalizes request to YYYY-MM-DD', async () => {
+    const result = await settle(
+      runToolContract(getTimeseriesTool, {
+        ...input,
+        startDate: '2024-1-1',
+        endDate: '20240102',
+      }),
+    );
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      request: { startDate: '2024-01-01', endDate: '2024-01-02' },
+    });
+    expect(text(result)).toContain('2024-01-01');
+    expect(text(result)).toContain('2024-01-02');
+
+    const bad = await runRaw(getTimeseriesTool, {
+      ...input,
+      startDate: '2025/6/1',
+      endDate: '2025-06-02',
+    });
+    expect(bad.isError).toBe(true);
+    expect(bad.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(text(bad)).toContain('YYYY-MM-DD');
+    expect(text(bad)).toContain('YYYY-M-D');
+    expect(text(bad)).toContain('YYYYMMDD');
+    expect(text(bad)).not.toContain('\\d{4}');
   });
 });

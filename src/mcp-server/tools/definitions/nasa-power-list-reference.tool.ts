@@ -101,6 +101,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
       );
       guidance.push(
         'Community changes physical units. Exact returned parameter units are authoritative; metric and imperial request modes do not make unlike quantities comparable.',
+        'POWER also lists a fourth Hydrology community (HY) on its configuration endpoints, but every HY parameter and unit is already served by SB at hourly (W m-2 solar) and by AG at daily, monthly and climatology (MJ/m^2/day solar). Use AG (or SB for hourly W m-2) for hydrologic work.',
       );
     } else if (topic === 'coverage') {
       entries.push(
@@ -212,7 +213,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
     }
     return {
       topic,
-      verifiedOn: '2026-11-23',
+      verifiedOn: '2026-12-23',
       documentationUrls: [
         'https://power.larc.nasa.gov/docs/services/api/',
         'https://power.larc.nasa.gov/docs/methodology/',
