@@ -1,6 +1,6 @@
 # nasa-power-mcp-server - Directory Structure
 
-Generated on: 2026-11-24 00:07:11
+Generated on: 2026-12-23 19:18:32
 
 ```text
 nasa-power-mcp-server/
@@ -192,6 +192,7 @@ nasa-power-mcp-server/
 │   │   ├── climate-zones.json
 │   │   ├── comparison-full.json
 │   │   ├── design-conditions-configuration.json
+│   │   ├── design-conditions-dubai.json
 │   │   ├── design-conditions-seattle-2001-2025.json
 │   │   ├── design-conditions-seattle-2020-2024.json
 │   │   ├── design-conditions-span-rejected.json
@@ -268,6 +269,7 @@ nasa-power-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

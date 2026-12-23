@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-23
+
+Fix empty-string design-condition indicators, accept YYYY-M-D and YYYYMMDD dates, document HY community omission, and adopt mcp-ts-core 0.13.27 with opt-in usage reports.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-11-23 · ⚠️ Breaking
 
 Adds nasa_power_get_design_conditions, and nasa_power_compare_locations accepts 20 locations, comparing 10 per call and returning the rest as deferredLocations. Breaking: possibleSharedGridCell is now grouped per parameter, and aliases or CTEs named like DuckDB metadata views are refused.
