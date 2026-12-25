@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-25 · ⚠️ Breaking
+
+Stage inline-fitting results on a live canvas_id (breaking for invalid tokens under DuckDB), list split calls on canvas-count refusals, add data-driven notices and period statistics, and fix regional orientation, PRECTOT/custom-year guards, search normalization, and blank inputs.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-23
 
 Fix empty-string design-condition indicators, accept YYYY-M-D and YYYYMMDD dates, document HY community omission, and adopt mcp-ts-core 0.13.27 with opt-in usage reports.
