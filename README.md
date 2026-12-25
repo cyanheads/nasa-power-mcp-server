@@ -52,7 +52,7 @@ Nine tools are enabled by default; `NASA_POWER_DATAFRAME_DROP_ENABLED=true` enab
 
 | Skill | Description |
 |:---|:---|
-| `nasa-power-guide` | Which tool answers a typical-month, dated or design-condition question, grid-cell size, data freshness, rate versus total units, degree days, the one-data-call-at-a-time gate, and SQL over staged tables |
+| `nasa-power-guide` | Which tool answers a typical-month, dated or design-condition question, grid-cell size, data freshness, rate versus total units, degree days, overlapping data calls, and SQL over staged tables |
 
 The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from the package, and MCP clients that support the Skills extension read it from the server as `skill://nasa-power-guide/SKILL.md`.
 
@@ -62,17 +62,17 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 
 - `latitude` / `longitude` and `temporalResolution`: `hourly` and `daily` take an inclusive `startDate` / `endDate` (`YYYY-MM-DD`, `YYYY-M-D` or `YYYYMMDD`, normalized to `YYYY-MM-DD` in `request`), `monthly` takes `startYear` / `endYear`. `selection` is a named `preset` (default `solar_pv`) or explicit `parameters`, at most 15 effective codes hourly and 20 otherwise, corrections included.
 - `community` (`RE`, `SB`, `AG`; default `RE`), `units` (`metric`, `imperial`) and `timeStandard` (`LST`, `UTC`). Optional `siteElevation` adds `PSC`; paired `windElevation` (10–300 meters) and `windSurface` add `WSC`. Use `nasa_power_list_reference` topic `wind_surfaces` for all 17 canonical NASA aliases, including `airportgrass`, `airportice` and `vegtype_1`; vegetation underscores are retained.
-- Returns `metadata`, `parameters`, `expansions`, `omittedParameters`, `summaries`, `rows`, an exact `rowCount` and `dataset` (null unless staged). Optional `canvas_id` reuses a canvas when staging is needed.
+- Returns `metadata`, `parameters` (with `statistic` on monthly whole-day extreme/range codes), `expansions`, `omittedParameters`, `summaries`, `rows`, an exact `rowCount` and `dataset` (null unless staged). Passing a live `canvas_id` under DuckDB stages even inline-fitting results onto that canvas for SQL joins (keeping all rows when rows plus handle fit 40,000 characters, or falling back inline with a notice if busy, full or empty); an unknown, wrong-tenant or expired `canvas_id` fails pre-fetch with `canvas_not_found`.
 - When the observations fit neither inline nor as a one-row preview beside the rest of the response (wide selections with hour-of-day groups), the summaries stage beside the observations as `summaryDataset`; `summaries` keeps one entry and `summaryCount` gives the exact total. Query the table in `summaryIndex` order; SQL `units: null` restores an omitted source unit.
-- Codes NASA lists but does not serve at the requested resolution (`GDD*` at monthly and climatology, `*_HR_MAX` and `*_HR_MIN` at monthly) fail with `unsupported_parameter` before any data request, naming the codes and the resolution that serves them. This holds for every data tool.
+- Codes NASA lists but does not serve at the requested resolution (`GDD*` at monthly and climatology, `*_HR_MAX` and `*_HR_MIN` at monthly) fail with `unsupported_parameter` before any data request, naming the codes and the resolution that serves them. At hourly and daily resolutions, `PRECTOT` is rewritten to `PRECTOTCORR` with a notice (`IMERG_PRECTOT` is untouched). This holds for every data tool.
 - A window that is reversed or outside the product's coverage fails with `invalid_window` before any data request, and the message states the range in force. This holds for every data tool. Monthly and climatology years before 1981 are rejected earlier, by the input schema's minimum.
 
 ---
 
 ### `nasa_power_get_climatology` <sub>tool</sub>
 
-- Point coordinates with the same selection and corrections; optional `startYear` and `endYear` together, covering at least two calendar years, otherwise the source product range. No `temporalResolution` input.
-- Small profiles remain inline; larger profiles return a bounded preview and complete `dataset` handle, and oversized summaries stage as `summaryDataset` with an exact `summaryCount`, as in `nasa_power_get_timeseries`. Pass optional `canvas_id` to reuse an existing workspace. Without DuckDB, an oversized result is refused with `canvas_required`, which lists calls that each fit inline: parameter groups for a wide selection.
+- Point coordinates with the same selection and corrections; optional `startYear` and `endYear` together, covering at least two calendar years, otherwise the source product range. Climate-zone codes (`T_ZONES`, `TM_ZONES`, `H_ZONES`) and return-period extremes (`CD_{DB,WB}_EXTREME_{MAX,MIN}_{05,10,20,50}`) require the precomputed default period — custom years fail with `unsupported_parameter` before data fetch (omit `startYear`/`endYear`, or use `nasa_power_get_design_conditions` for custom-year return periods). No `temporalResolution` input.
+- Small profiles remain inline unless a live `canvas_id` is supplied under DuckDB, in which case they stage onto that canvas too (a stale or unknown token fails pre-fetch with `canvas_not_found`); larger profiles return a bounded preview and complete `dataset` handle, and oversized summaries stage as `summaryDataset` with an exact `summaryCount`, as in `nasa_power_get_timeseries`. Without DuckDB (`canvas_required`), or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`), an oversized refusal returns `rowCount`, `inlineRows` and inline-sized `calls`: parameter groups for a wide selection.
 - Group codes list only their actually returned members in `expansions`, on every data tool: `SI_EF_TILTED_SURFACE` and the distinct `SI_TILTED_AVG`, `SI_TILTED_MIN`, `SI_TILTED_MAX` groups (numeric angles and N/S orientation text included), the `SI_TRACKER_AVG`, `SI_TRACKER_MIN`, `SI_TRACKER_MAX` groups, hour-of-day `*_HR` groups (members `*_00` … `*_23`, monthly and climatology) and `*_HR_MAX` / `*_HR_MIN` groups (members `*_00_MAX` … `*_23_MAX`, climatology). A group is omitted only when none of its members return.
 
 ---
@@ -90,7 +90,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 
 - One `parameter` over ordered `latitudeMin` / `latitudeMax` and `longitudeMin` / `longitudeMax`, each axis spanning 2–10 degrees (`invalid_region` otherwise); split antimeridian regions into separate calls. `temporalResolution` is `daily`, `monthly` or `climatology`. `PSC` and `WSC` are point-only corrections: requesting either fails with `invalid_correction`, and the hint names the uncorrected parameter to request or the point tools that serve the corrected one.
 - Daily regions require date bounds and monthly regions require year bounds. Regional climatology accepts no year fields and reports the source's precomputed period; use `nasa_power_get_climatology` for a custom point year window.
-- Returns cell-tagged `rows`, `cellCount` and per-period `summaries` with equal-weight cell `min` / `mean` / `max`, not area-weighted. Optional `canvas_id` reuses a canvas for staging.
+- Returns cell-tagged `rows`, `cellCount` and per-period `summaries` with equal-weight cell `min` / `mean` / `max`, not area-weighted. Optional `canvas_id` stages even inline-fitting results onto that live canvas under DuckDB (an unknown or expired token fails pre-fetch with `canvas_not_found`).
 - Oversized summary envelopes return `summaryDataset` with all cross-cell summaries, exact `summaryCount` and a whole-record inline preview. Query the table in `summaryIndex` order; SQL `units: null` restores an omitted source unit. Observations and summaries register together and retain linked provenance.
 
 ---
@@ -101,7 +101,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 - One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in `deferredLocations`, exactly as sent; the field appears only when locations were deferred. Send them as `locations` with every other argument unchanged, and the returned `canvas_id` to keep both calls' tables together. Sites renumber from `location_1` in each call, so match them across calls by `label`.
 - Returns successful `locations` with per-site provenance, location-tagged `rows`, annual and calendar-season `summaries`, and `failed` entries with `partial: true` when some sites fail; all-site failure returns `all_locations_failed`. `failed` and the `request` echo cover the compared sites only.
 - `possibleSharedGridCell` is a list of `{ parameters, locations }` groups: sites whose series match exactly, nulls included, for every listed parameter, so they likely read one grid cell. Grouping is per parameter because solar and meteorology use different grids; a parameter with fewer than two distinct valid values is not checked. Groups cover one call's sites.
-- Optional `sort` (`parameter`, `direction` `asc` / `desc`) orders by a selected numeric parameter with known identical units. Optional `canvas_id` reuses a canvas for staging.
+- Optional `sort` (`parameter`, `direction` `asc` / `desc`) orders by a selected numeric parameter with known identical units. Optional `canvas_id` stages even inline-fitting comparisons onto that live canvas under DuckDB (an unknown or expired token fails pre-fetch with `canvas_not_found`).
 - When summaries exceed the response budget, `summaryDatasets.buckets` and `summaryDatasets.locations` point to complete SQL tables; inline summaries become whole-record previews and each location includes `summaryCount`. Query in `summaryIndex` order; the location-summary table includes `locationId`. SQL `units: null` represents an omitted source unit, not a known unit.
 
 ---
@@ -109,15 +109,15 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 ### `nasa_power_search_parameters` <sub>tool</sub>
 
 - `community` (default `RE`), `temporalResolution` (default `daily`), optional `filter` (up to 256 characters), `offset` and positive integer `limit` (default 20, effective cap 100 with a notice when capped).
-- Every case-insensitive `filter` token must match a code, name or definition across the complete dictionary before sorted pagination; a blank filter browses it. `entries`, `total`, `hasMore` and `truncated` describe the page.
-- Codes NASA lists but does not serve at the selected resolution are left out before counting and paging; a `notice` names any the filter matched, with the resolution to request instead.
+- Every `filter` token must match a code, name or definition across the complete dictionary before sorted pagination, ignoring case, accents and punctuation (preserving underscores and decimal numbers); a blank filter browses it. `entries`, `total`, `hasMore` and `truncated` describe the page.
+- Codes NASA lists but does not serve at the selected resolution, plus `PRECTOT` at hourly and daily (answered as `PRECTOTCORR`), are left out before counting and paging; a `notice` names any the filter matched, with the resolution or replacement code to request instead. Returned IMERG or TEMPO entries also carry a `notice` stating they require `timeStandard: "UTC"`.
 
 ---
 
 ### `nasa_power_list_reference` <sub>tool</sub>
 
 - `topic`: `presets` (default), `communities`, `coverage`, `missing_data`, `wind_surfaces` or `dataframes`.
-- Returns typed `entries`, `guidance`, `documentationUrls` and `verifiedOn`. Presets are `solar_pv`, `wind_turbine`, `building_hvac`, `agroclimatology` and `water_balance`; `building_hvac` is unavailable hourly. `agroclimatology` adds `T2M_MAX` and `T2M_MIN` outside hourly resolution; monthly/climatology extremes remain source aggregates, without reconstructed daily records or calculated growing degree days. Growing degree days (`GDD*`) are served at daily resolution only.
+- Returns typed `entries`, `guidance`, `documentationUrls` and `verifiedOn`. Presets are `solar_pv`, `wind_turbine`, `building_hvac`, `agroclimatology` and `water_balance`; `building_hvac` is unavailable hourly. `agroclimatology` expands to 5 codes hourly, 7 daily and climatology (adding `T2M_MAX` and `T2M_MIN`), and 9 monthly (also adding `T2M_MAX_AVG` and `T2M_MIN_AVG`). At monthly and climatology, `T2M_MAX`/`T2M_MIN` are single-day period extremes; for typical daily highs and lows, average monthly `T2M_MAX_AVG`/`T2M_MIN_AVG` across years (no climatology code returns them). Growing degree days (`GDD*`) are served at daily resolution only.
 
 ---
 
@@ -150,13 +150,13 @@ POWER-specific:
 - Historical gridded observations, rather than site measurements or forecasts. Meteorological coverage starts in 1981, solar in 1984 and hourly in 2001; source configuration and publication latency further constrain availability.
 - One active upstream request, starts at least two seconds apart, bounded retries and a 55-second overall call deadline. NASA publishes no numeric request allowance. References cache for 24 hours and observations for 10 minutes.
 - Source fill values become `null`; zero remains a measurement. Monthly annual keys and climatology `ANN` remain distinct from monthly observations. LST labels have no UTC offset.
-- `T_ZONES` and `TM_ZONES` retain numeric climate-zone codes with `valueKind: categorical`, including in SQL column metadata. They have no arithmetic summaries or comparison sort metrics; explicit numeric sorting by either is rejected.
+- `T_ZONES`, `TM_ZONES` and `H_ZONES` (and any parameter with `units: "zones"`) retain numeric climate-zone codes with `valueKind: categorical`, including in SQL column metadata. They have no arithmetic summaries or comparison sort metrics; explicit numeric sorting by any of them is rejected.
 
 Agent-friendly output:
 
 - Scientific provenance — source API version, dataset identifiers, endpoint and access time accompany results; preserve returned units and attribute NASA POWER.
 - Explicit gaps — `omittedParameters` distinguishes an absent series from fill values; arithmetic observation means and calendar-season buckets are not climate normals, annual yields or water balances.
-- Complete datasets — inline outputs each fit 40,000 characters. Larger datasets stage all rows with a preview of at most 20 rows and a `dataset` handle; unsupported requests fail with narrowing guidance, and oversized ones without DuckDB fail with `canvas_required` and a list of calls that each fit inline, instead of returning a capped source prefix.
+- Complete datasets — inline outputs each fit 40,000 characters. Larger datasets stage all rows with a preview of at most 20 rows and a `dataset` handle; under DuckDB, supplying a live `canvas_id` also stages inline-fitting results onto that canvas (preserving all rows when rows plus handle fit 40,000 characters, or falling back inline with a notice if busy, full or empty). Unsupported requests fail with narrowing guidance, and oversized ones without DuckDB (`canvas_required`) or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`) return `rowCount`, `inlineRows` and inline-sized `calls`, instead of returning a capped source prefix.
 
 Staging requires DuckDB and supports at most 250,000 rows, 64 parameter columns and 32 MiB of serialized rows per dataset. Canvases are process-local capabilities: pass the returned token explicitly and route later calls to the same process. Tables expire after 30 minutes with eight tables per canvas. Defaults are one idle hour and six absolute hours per canvas, four canvases per tenant, eight per process, and 256 MiB engine memory per canvas. Operators can size canvas capacity, memory and lifetime below; engine memory does not bound total RSS or temporary disk.
 

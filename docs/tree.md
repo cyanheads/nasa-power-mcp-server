@@ -1,6 +1,6 @@
 # nasa-power-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 19:18:32
+Generated on: 2026-12-25 15:52:09
 
 ```text
 nasa-power-mcp-server/
@@ -178,6 +178,7 @@ nasa-power-mcp-server/
 │   │       ├── errors.ts
 │   │       ├── index.ts
 │   │       ├── normalize.ts
+│   │       ├── notices.ts
 │   │       ├── power-service.ts
 │   │       ├── presets.ts
 │   │       ├── summarize.ts
@@ -210,6 +211,7 @@ nasa-power-mcp-server/
 │   ├── integration/
 │   ├── mcp-server/
 │   │   └── tools/
+│   │       ├── nasa-power-canvas-staging.test.ts
 │   │       ├── nasa-power-climatology-native.test.ts
 │   │       ├── nasa-power-dataframe-gating.test.ts
 │   │       ├── nasa-power-dataframe.test.ts
@@ -219,7 +221,8 @@ nasa-power-mcp-server/
 │   │       ├── nasa-power-point-discovery.test.ts
 │   │       ├── nasa-power-reference-config.test.ts
 │   │       ├── nasa-power-reference-size-recovery.test.ts
-│   │       └── nasa-power-regional-summaries.test.ts
+│   │       ├── nasa-power-regional-summaries.test.ts
+│   │       └── nasa-power-search-normalization-timing.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
@@ -238,6 +241,7 @@ nasa-power-mcp-server/
 │   │   └── power/
 │   │       ├── design-conditions.test.ts
 │   │       ├── errors.test.ts
+│   │       ├── notices.test.ts
 │   │       ├── parameter-caps.test.ts
 │   │       ├── power-service.test.ts
 │   │       └── science.test.ts
