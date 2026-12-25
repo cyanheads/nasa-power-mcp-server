@@ -300,6 +300,73 @@ describe('nasa_power_get_design_conditions', () => {
     });
     expect(sent.map((url) => url.pathname)).toEqual([CONFIGURATION_PATH]);
   });
+
+  it('characterizes string numeric years and null years through the public parser', async () => {
+    serve();
+    const stringYears = await call({
+      ...SEATTLE,
+      startYear: '2020',
+      endYear: '2024',
+    } as unknown as Parameters<typeof runToolContract<typeof getDesignConditionsTool>>[1]);
+    expect(stringYears.isError).not.toBe(true);
+    expect(stringYears.structuredContent).toMatchObject({
+      request: { ...SEATTLE, startYear: 2020, endYear: 2024 },
+    });
+
+    const nullYears = await call({
+      ...SEATTLE,
+      startYear: null,
+      endYear: null,
+    } as unknown as Parameters<typeof runToolContract<typeof getDesignConditionsTool>>[1]);
+    expect(nullYears.isError).not.toBe(true);
+    expect(nullYears.structuredContent).toMatchObject({
+      request: { ...SEATTLE, startYear: 2001, endYear: 2025 },
+    });
+  });
+
+  it('treats blank startYear and endYear as omitted while rejecting whitespace, bad numeric strings, and blank coordinates (#56)', async () => {
+    serve();
+    const blank = await call({
+      ...SEATTLE,
+      startYear: '',
+      endYear: '',
+    } as unknown as Parameters<typeof runToolContract<typeof getDesignConditionsTool>>[1]);
+    expect(blank.isError).not.toBe(true);
+    const { data } = expectParity(blank);
+    expect(data.request).toEqual({ ...SEATTLE, startYear: 2001, endYear: 2025 });
+
+    const spaced = await call({
+      ...SEATTLE,
+      startYear: ' 2020 ',
+      endYear: '2024',
+    } as unknown as Parameters<typeof runToolContract<typeof getDesignConditionsTool>>[1]);
+    expect(spaced.isError).not.toBe(true);
+    expect(spaced.structuredContent).toMatchObject({
+      request: { ...SEATTLE, startYear: 2020, endYear: 2024 },
+    });
+
+    const beforeCount = sent.length;
+    for (const bad of [
+      { ...SEATTLE, startYear: '   ', endYear: '' },
+      { ...SEATTLE, startYear: '2020', endYear: '   ' },
+      { ...SEATTLE, startYear: '02020', endYear: '2024' },
+      { ...SEATTLE, startYear: '2e3', endYear: '2024' },
+      { ...SEATTLE, startYear: '2020.0', endYear: '2024' },
+      { ...SEATTLE, startYear: true, endYear: 2024 },
+      { latitude: '', longitude: SEATTLE.longitude },
+      { latitude: SEATTLE.latitude, longitude: '' },
+    ]) {
+      const res = await runToolContract(
+        getDesignConditionsTool,
+        bad as unknown as Parameters<typeof runToolContract<typeof getDesignConditionsTool>>[1],
+      );
+      expect(res.isError, JSON.stringify(bad)).toBe(true);
+      expect(res.structuredContent, JSON.stringify(bad)).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+    }
+    expect(sent).toHaveLength(beforeCount);
+  });
 });
 
 describe('nasa_power_list_reference design-condition coverage', () => {

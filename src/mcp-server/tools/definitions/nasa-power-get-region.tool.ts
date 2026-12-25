@@ -3,38 +3,40 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatFaithfully } from '@/services/canvas/format.js';
-import { getCanvasService } from '@/services/canvas/index.js';
+import { composeNotices, getCanvasService } from '@/services/canvas/index.js';
 import { estimateRegionBytes } from '@/services/canvas/producer-estimate.js';
 import {
   DatasetHandleSchema,
+  datasetNotices,
   getPowerService,
   normalizeDateWindow,
+  optionalBlank,
   RECOVERIES,
   RegionalDatasetSchema,
   RegionRequestSchema,
 } from '@/services/power/index.js';
+import { rewriteAliasedParameters } from '@/services/power/unserved-parameters.js';
+
+const regionCanvasId = optionalBlank(
+  CanvasIdSchema.optional(),
+  'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting regions onto that canvas for SQL joins',
+);
 
 /** Retrieve one parameter across the complete returned native grid. */
 export const getRegionTool = tool('nasa_power_get_region', {
   title: 'Get NASA POWER region',
   description:
-    'Retrieve one parameter over ordered latitude/longitude bounds spanning 2–10 degrees per axis, at daily, monthly or climatology resolution. Regional climatology uses the precomputed source period and accepts no year fields; use nasa_power_get_climatology for custom years at a point. Split antimeridian regions into separate calls. Returns cell identities and separate per-period equal-weight cell statistics, not area-weighted estimates. Oversized observations and summaries stage completely with previews, exact counts and SQL handles; query summaryDataset in summaryIndex order.',
+    'Retrieve one parameter over ordered latitude/longitude bounds spanning 2–10 degrees per axis, at daily, monthly or climatology resolution. Regional climatology uses the precomputed source period and accepts no year fields; use nasa_power_get_climatology for custom years at a point. Split antimeridian regions into separate calls. Returns cell identities and separate per-period equal-weight cell statistics, not area-weighted estimates. Oversized observations and summaries, or any call supplying a live canvas_id under DuckDB, stage completely with SQL handles; query summaryDataset in summaryIndex order.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.discriminatedUnion('temporalResolution', [
-    RegionRequestSchema.options[0].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
-    RegionRequestSchema.options[1].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
-    RegionRequestSchema.options[2].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
+    RegionRequestSchema.options[0].extend({ canvas_id: regionCanvasId }),
+    RegionRequestSchema.options[1].extend({ canvas_id: regionCanvasId }),
+    RegionRequestSchema.options[2].extend({ canvas_id: regionCanvasId }),
   ]),
   output: RegionalDatasetSchema.extend({
     rowCount: z.number().int().describe('Exact full normalized observation count'),
     dataset: DatasetHandleSchema.nullable().describe(
-      'Full-table handle on overflow, otherwise null',
+      'Full-table handle when observations are staged (on overflow or when canvas_id is supplied under DuckDB); null when returned inline without staging',
     ),
     summaryCount: z
       .number()
@@ -45,6 +47,14 @@ export const getRegionTool = tool('nasa_power_get_region', {
       'Complete cross-cell summaries ordered by summaryIndex; SQL NULL units restore an omitted source unit',
     ),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Non-fatal guidance, such as parameter aliasing (PRECTOT to PRECTOTCORR), UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
+      ),
+  },
   errors: [
     {
       reason: 'unsupported_parameter',
@@ -84,6 +94,7 @@ export const getRegionTool = tool('nasa_power_get_region', {
       recovery:
         'Wait for the reported retry delay before repeating this request; reuse an existing result when possible.',
       thrownBy: 'service',
+      retryable: true,
     },
     {
       reason: 'request_queue_full',
@@ -152,10 +163,15 @@ export const getRegionTool = tool('nasa_power_get_region', {
       thrownBy: 'service',
     },
   ],
-  handler(input, ctx) {
+  async handler(input, ctx) {
     const { canvas_id, ...request } = input;
     const normalized = normalizeDateWindow(request);
+    const aliasNotice = rewriteAliasedParameters(
+      [normalized.parameter],
+      normalized.temporalResolution,
+    ).notice;
     const canvas = getCanvasService();
+    await canvas.verifyCanvasToken(canvas_id, ctx);
     return canvas.withProducer(estimateRegionBytes(normalized), ctx, async (producerCtx, lease) => {
       const power = getPowerService();
       const budget = power.createCallBudget(producerCtx, false, {
@@ -163,12 +179,16 @@ export const getRegionTool = tool('nasa_power_get_region', {
         onHeldBytes: lease.bodyBytes,
       });
       const callCtx = { ...producerCtx, signal: budget.signal };
+      const dataset = await power.region(normalized, callCtx, budget);
+      const dataNotice = composeNotices(aliasNotice, datasetNotices(dataset));
       return canvas.presentRegion(
-        await power.region(normalized, callCtx, budget),
+        dataset,
         canvas_id,
         callCtx,
         'nasa_power_get_region',
         lease,
+        dataNotice,
+        dataNotice,
       );
     });
   },

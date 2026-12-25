@@ -86,12 +86,23 @@ describe('geographic HTTP contracts', () => {
         Object.fromEntries(
           [
             'T2M',
+            'T2M_MAX',
+            'T2M_MAX_AVG',
             'RH2M',
             'T_ZONES',
             'TM_ZONES',
+            'H_ZONES',
+            'CD_DB_EXTREME_MAX_05',
+            'PRECTOT',
+            'PRECTOTCORR',
             'GDD10',
             'ALLSKY_SFC_SW_DWN_HR_MAX',
             'SI_TRACKER_AVG',
+            'SI_TILTED_AVG',
+            'SI_TILTED_MIN',
+            'SI_TILTED_MAX',
+            'IMERG_PRECTOT',
+            'SFMC',
           ].map((code) => [code, {}]),
         ),
       );
@@ -121,7 +132,7 @@ describe('geographic HTTP contracts', () => {
   const observations = () =>
     fetcher.mock.calls.filter(([url]) => /\/(point|regional)\?/.test(String(url)));
 
-  it.each(['T_ZONES', 'TM_ZONES'])(
+  it.each(['T_ZONES', 'TM_ZONES', 'H_ZONES'])(
     'excludes %s from comparison arithmetic and rejects explicit numeric sorting',
     async (code) => {
       reply = () =>
@@ -1450,6 +1461,540 @@ describe('geographic HTTP contracts', () => {
       for (const site of sites.slice(10)) expect(markdownText(text(result))).toContain(site.label);
       const rows = await resend(compareLocationsTool, args, split.calls);
       expect(rows).toHaveLength(130);
+    });
+  });
+
+  it.each(['SI_EF_TILTED_SURFACE', 'SI_TILTED_AVG', 'SI_TILTED_MIN', 'SI_TILTED_MAX'] as const)(
+    'normalizes regional %s numeric 1/0 orientation values to S/N on both surfaces',
+    async (parameter) => {
+      const prefix = parameter === 'SI_EF_TILTED_SURFACE' ? 'SI_TILTED_AVG' : parameter;
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [
+            feature(
+              {
+                [`${prefix}_OPTIMAL`]: { JAN: 3.5, APR: 5.2, ANN: 4.6 },
+                [`${prefix}_OPTIMAL_ANG`]: { JAN: 64.0, APR: 23.5, ANN: 33.0 },
+                [`${prefix}_OPTIMAL_ANG_ORT`]: { JAN: 1.0, APR: 0.0, ANN: -999 },
+              },
+              41.5,
+            ),
+          ],
+          header: { fill_value: -999 },
+          parameters: {
+            [`${prefix}_OPTIMAL`]: { units: 'kW-hr/m^2/day' },
+            [`${prefix}_OPTIMAL_ANG`]: { units: 'Degrees' },
+            [`${prefix}_OPTIMAL_ANG_ORT`]: { units: 'N/S Orientation' },
+          },
+        });
+      const { startDate: _s, endDate: _e, parameter: _p, ...bounds } = region;
+      const result = await settle(
+        runRaw(getRegionTool, { ...bounds, temporalResolution: 'climatology', parameter }),
+      );
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        omittedParameters: [],
+        rows: [
+          { [`${prefix}_OPTIMAL_ANG`]: 64, [`${prefix}_OPTIMAL_ANG_ORT`]: 'S' },
+          { [`${prefix}_OPTIMAL_ANG`]: 23.5, [`${prefix}_OPTIMAL_ANG_ORT`]: 'N' },
+          { [`${prefix}_OPTIMAL_ANG`]: 33, [`${prefix}_OPTIMAL_ANG_ORT`]: null },
+        ],
+      });
+      const summaries = (result.structuredContent as { summaries: { parameter: string }[] })
+        .summaries;
+      expect(summaries.every((s) => !s.parameter.endsWith('_ORT'))).toBe(true);
+      expect(text(result)).toContain(`${prefix}_OPTIMAL_ANG_ORT`);
+    },
+  );
+
+  it('propagates statistic metadata through get_region and compare_locations on both surfaces', async () => {
+    reply = (url) => {
+      if (url.pathname.endsWith('/regional'))
+        return Response.json({
+          type: 'FeatureCollection',
+          features: [feature({ T2M_MAX: { JAN: 12, ANN: 42 } }, 41.5)],
+          header: { fill_value: -999 },
+          parameters: { T2M_MAX: { units: 'C' } },
+        });
+      return Response.json({
+        ...feature({ T2M_MAX: { JAN: 12, ANN: 42 }, T2M_MAX_AVG: { JAN: 7, ANN: 35 } }),
+        header: { fill_value: -999 },
+        parameters: { T2M_MAX: { units: 'C' }, T2M_MAX_AVG: { units: 'C' } },
+      });
+    };
+    const { startDate: _s, endDate: _e, parameter: _p, ...bounds } = region;
+    const reg = await settle(
+      runRaw(getRegionTool, { ...bounds, temporalResolution: 'climatology', parameter: 'T2M_MAX' }),
+    );
+    expect(reg.isError).not.toBe(true);
+    expect(reg.structuredContent).toMatchObject({
+      parameters: [
+        { code: 'T2M_MAX', statistic: expect.stringContaining('every year of the period') },
+      ],
+    });
+    expect(text(reg)).toContain('every year of the period');
+
+    const cmp = await settle(
+      runRaw(compareLocationsTool, {
+        locations: locations.slice(0, 2),
+        selection: { mode: 'parameters', parameters: ['T2M_MAX', 'T2M_MAX_AVG'] },
+      }),
+    );
+    expect(cmp.isError).not.toBe(true);
+    expect(cmp.structuredContent).toMatchObject({
+      parameters: [
+        { code: 'T2M_MAX', statistic: expect.stringContaining('every year of the period') },
+        { code: 'T2M_MAX_AVG', statistic: expect.stringContaining('average monthly T2M_MAX_AVG') },
+      ],
+      locations: [
+        {
+          parameters: [
+            { code: 'T2M_MAX', statistic: expect.stringContaining('every year of the period') },
+            {
+              code: 'T2M_MAX_AVG',
+              statistic: expect.stringContaining('average monthly T2M_MAX_AVG'),
+            },
+          ],
+        },
+        {
+          parameters: [
+            { code: 'T2M_MAX', statistic: expect.stringContaining('every year of the period') },
+            {
+              code: 'T2M_MAX_AVG',
+              statistic: expect.stringContaining('average monthly T2M_MAX_AVG'),
+            },
+          ],
+        },
+      ],
+    });
+    expect(text(cmp)).toContain('average monthly T2M_MAX_AVG');
+  });
+
+  it('refuses custom-year climatology comparison for zone/return-period codes before any site fetch', async () => {
+    const result = await settle(
+      runRaw(compareLocationsTool, {
+        locations: locations.slice(0, 2),
+        startYear: 1991,
+        endYear: 2020,
+        selection: { mode: 'parameters', parameters: ['T2M', 'T_ZONES'] },
+      }),
+    );
+    failure(result, 'unsupported_parameter');
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { parameters: ['T_ZONES'] } },
+    });
+    expect(observations()).toHaveLength(0);
+  });
+
+  it('rewrites PRECTOT on get_region and compare_locations (including sort.parameter) and composes with deferral notice', async () => {
+    reply = (url) => {
+      if (url.pathname.endsWith('/regional'))
+        return Response.json({
+          type: 'FeatureCollection',
+          features: [feature({ PRECTOTCORR: { '20240101': 2, '20240102': 4 } }, 41.5)],
+          header: { fill_value: -999 },
+          parameters: { PRECTOTCORR: { units: 'mm/day' } },
+        });
+      const lat = Number(url.searchParams.get('latitude'));
+      return Response.json({
+        ...feature({ PRECTOTCORR: { '20240101': lat, '20240102': lat + 2 } }, lat),
+        header: { fill_value: -999 },
+        parameters: { PRECTOTCORR: { units: 'mm/day' } },
+      });
+    };
+    const reg = await settle(runRaw(getRegionTool, { ...region, parameter: 'PRECTOT' }));
+    expect(reg.isError).not.toBe(true);
+    expect(reg.structuredContent).toMatchObject({
+      omittedParameters: [],
+      notice: expect.stringContaining('PRECTOTCORR'),
+    });
+    expect(text(reg)).toContain('PRECTOTCORR');
+
+    const twelve = Array.from({ length: 12 }, (_, i) => ({
+      latitude: 30 + i,
+      longitude: -100,
+      label: `site ${i + 1}`,
+    }));
+    const cmp = await settle(
+      runRaw(compareLocationsTool, {
+        temporalResolution: 'daily',
+        startDate: '2024-01-01',
+        endDate: '2024-01-02',
+        locations: twelve,
+        selection: { mode: 'parameters', parameters: ['PRECTOT', 'PRECTOTCORR'] },
+        sort: { parameter: 'PRECTOT', direction: 'desc' },
+      }),
+    );
+    expect(cmp.isError).not.toBe(true);
+    expect(cmp.structuredContent).toMatchObject({
+      sort: { parameter: 'PRECTOTCORR', direction: 'desc' },
+      locations: [{ locationId: 'location_10' }, ...Array.from({ length: 9 }, () => ({}))],
+      notice: expect.stringMatching(/Input locations 11–12.*PRECTOTCORR/s),
+    });
+    expect(text(cmp)).toContain('PRECTOTCORR');
+  });
+
+  describe('geographic power notices (#49, #52, #53)', () => {
+    it('emits UTC-only, all-null soil-wetness, and interim notices on get_region and omits when any cell is valid', async () => {
+      /** 1. Regional IMERG_PRECTOT monthly all-null under LST -> UTC-only notice. */
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [
+            feature({ IMERG_PRECTOT: { '201501': -999, '201513': -999 } }, 40),
+            feature({ IMERG_PRECTOT: { '201501': -999, '201513': -999 } }, 41),
+          ],
+          header: { fill_value: -999, time_standard: 'LST', sources: [] },
+          parameters: { IMERG_PRECTOT: { units: 'mm/day' } },
+        });
+      const { startDate: _s, endDate: _e, parameter: _p, ...bounds } = region;
+      const imergReg = await settle(
+        runRaw(getRegionTool, {
+          ...bounds,
+          temporalResolution: 'monthly',
+          startYear: 2015,
+          endYear: 2015,
+          parameter: 'IMERG_PRECTOT',
+        }),
+      );
+      expect(imergReg.isError).not.toBe(true);
+      expect(imergReg.structuredContent).toMatchObject({
+        notice: expect.stringMatching(/IMERG_PRECTOT.*UTC/s),
+      });
+      expect(text(imergReg)).toContain((imergReg.structuredContent as { notice: string }).notice);
+
+      /** 2. Regional SFMC all-null with GEOSIT -> both all-null soil-wetness + GEOSIT notices composed. */
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [
+            feature({ SFMC: { '20240101': -999, '20240102': -999 } }, 40),
+            feature({ SFMC: { '20240101': -999, '20240102': -999 } }, 41),
+          ],
+          header: { fill_value: -999, time_standard: 'LST', sources: ['GEOSIT'] },
+          parameters: { SFMC: { units: 'm3 m-3' } },
+        });
+      const sfmcReg = await settle(runRaw(getRegionTool, { ...region, parameter: 'SFMC' }));
+      expect(sfmcReg.isError).not.toBe(true);
+      const sfmcNotice = (sfmcReg.structuredContent as { notice: string }).notice;
+      expect(sfmcNotice).toContain('No valid values for SFMC in this window');
+      expect(sfmcNotice).toContain('GWETTOP, GWETROOT and GWETPROF');
+      expect(sfmcNotice).toContain('GEOSIT');
+      expect(text(sfmcReg)).toContain(sfmcNotice);
+
+      /** 3. Regional SFMC with one valid cell stays quiet on all-null notice. */
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [
+            feature({ SFMC: { '20240103': -999, '20240104': -999 } }, 40),
+            feature({ SFMC: { '20240103': 0.25, '20240104': -999 } }, 41),
+          ],
+          header: { fill_value: -999, time_standard: 'LST', sources: ['MERRA2'] },
+          parameters: { SFMC: { units: 'm3 m-3' } },
+        });
+      const partialReg = await settle(
+        runRaw(getRegionTool, {
+          ...region,
+          startDate: '2024-01-03',
+          endDate: '2024-01-04',
+          parameter: 'SFMC',
+        }),
+      );
+      expect(partialReg.isError).not.toBe(true);
+      expect(partialReg.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('emits comparison notices once across sites, stays quiet when one site has valid values, and composes with deferral', async () => {
+      /** 1. Site 1 has GEOSIT, site 2 has FLASHFLUX; SFMC is all-null at both -> one combined notice. */
+      reply = (url) => {
+        const lat = Number(url.searchParams.get('latitude'));
+        return Response.json({
+          ...feature({ SFMC: { '20240101': -999, '20240102': -999 } }, lat),
+          header: {
+            fill_value: -999,
+            time_standard: 'LST',
+            sources: [lat === 40 ? 'GEOSIT' : 'FLASHFLUX'],
+          },
+          parameters: { SFMC: { units: 'm3 m-3' } },
+        });
+      };
+      const allNullCmp = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'daily',
+          startDate: '2024-01-01',
+          endDate: '2024-01-02',
+          locations: locations.slice(0, 2),
+          selection: { mode: 'parameters', parameters: ['SFMC'] },
+        }),
+      );
+      expect(allNullCmp.isError).not.toBe(true);
+      const cmpNotice = (allNullCmp.structuredContent as { notice: string }).notice;
+      expect(cmpNotice).toContain('No valid values for SFMC in this window');
+      expect(cmpNotice).toContain('GWETTOP, GWETROOT and GWETPROF');
+      expect(cmpNotice).toContain('GEOSIT');
+      expect(cmpNotice).toContain('FLASHFLUX');
+      expect(cmpNotice.match(/Part of this window/g)).toHaveLength(1);
+      expect(text(allNullCmp)).toContain(cmpNotice);
+
+      /** 2. Site 1 all-null, site 2 valid -> no all-null notice. */
+      reply = (url) => {
+        const lat = Number(url.searchParams.get('latitude'));
+        return Response.json({
+          ...feature({ SFMC: { '20240103': lat === 40 ? -999 : 0.31, '20240104': -999 } }, lat),
+          header: { fill_value: -999, time_standard: 'LST', sources: ['MERRA2'] },
+          parameters: { SFMC: { units: 'm3 m-3' } },
+        });
+      };
+      const oneValidCmp = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'daily',
+          startDate: '2024-01-03',
+          endDate: '2024-01-04',
+          locations: locations.slice(0, 2),
+          selection: { mode: 'parameters', parameters: ['SFMC'] },
+        }),
+      );
+      expect(oneValidCmp.isError).not.toBe(true);
+      expect(oneValidCmp.structuredContent).not.toHaveProperty('notice');
+
+      /** 3. Deferred comparison (12 sites) with IMERG_PRECTOT under LST + GEOSIT composes deferral + UTC-only + GEOSIT once. */
+      const twelve = Array.from({ length: 12 }, (_, i) => ({
+        latitude: 30 + i,
+        longitude: -100,
+        label: `site ${i + 1}`,
+      }));
+      reply = (url) =>
+        Response.json({
+          ...feature(
+            { IMERG_PRECTOT: { '20240101': -999, '20240102': -999 } },
+            Number(url.searchParams.get('latitude')),
+          ),
+          header: { fill_value: -999, time_standard: 'LST', sources: ['geosit'] },
+          parameters: { IMERG_PRECTOT: { units: 'mm/day' } },
+        });
+      const deferredCmp = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'daily',
+          startDate: '2024-01-01',
+          endDate: '2024-01-02',
+          locations: twelve,
+          selection: { mode: 'parameters', parameters: ['IMERG_PRECTOT'] },
+        }),
+      );
+      expect(deferredCmp.isError).not.toBe(true);
+      const defNotice = (deferredCmp.structuredContent as { notice: string }).notice;
+      expect(defNotice).toContain('Input locations 11–12 were not compared');
+      expect(defNotice).toContain('IMERG_PRECTOT');
+      expect(defNotice).toContain('UTC');
+      expect(defNotice).toContain('GEOSIT');
+      expect(defNotice.match(/GEOSIT/g)).toHaveLength(1);
+      expect(text(deferredCmp)).toContain(defNotice);
+    });
+  });
+
+  describe('input handling characterization (#56)', () => {
+    it('characterizes stringified sort, null sort, and PRECTOT sort alias rewrite', async () => {
+      reply = (url) => {
+        const lat = Number(url.searchParams.get('latitude'));
+        return Response.json({
+          ...feature({ PRECTOTCORR: { '20240101': lat, '20240102': lat } }, lat),
+          header: { fill_value: -999, sources: ['MERRA2'] },
+          parameters: { PRECTOTCORR: { units: 'mm/day' } },
+        });
+      };
+      const sorted = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'daily',
+          startDate: '2024-1-1',
+          endDate: '20240102',
+          locations,
+          selection: { mode: 'parameters', parameters: ['prectot'] },
+          sort: '{"parameter":" prectot ","direction":"desc"}',
+          community: null,
+          units: null,
+          timeStandard: null,
+          canvas_id: null,
+        }),
+      );
+      expect(sorted.isError).not.toBe(true);
+      expect(sorted.structuredContent).toMatchObject({
+        sort: { parameter: 'PRECTOTCORR', direction: 'desc' },
+        locations: [{ latitude: 42 }, { latitude: 41 }, { latitude: 40 }],
+      });
+
+      reply = () => Response.json(point());
+      const nullSort = await settle(
+        runRaw(compareLocationsTool, {
+          locations,
+          selection,
+          sort: null,
+          startYear: null,
+          endYear: null,
+        }),
+      );
+      expect(nullSort.isError).not.toBe(true);
+      expect(nullSort.structuredContent).toMatchObject({ sort: null });
+    });
+
+    it('accepts blank optional fields on region and compare including blank sort while rejecting malformed sort, whitespace, and blank required fields (#56)', async () => {
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [feature({ T2M: { '20240101': 10, '20240102': 12 } })],
+          header: { fill_value: -999, sources: ['MERRA2'] },
+          parameters: { T2M: { units: 'C' } },
+        });
+      const regionBlank = await settle(
+        runRaw(getRegionTool, {
+          ...region,
+          temporalResolution: '',
+          community: '',
+          units: '',
+          timeStandard: '',
+          canvas_id: '',
+          startDate: '2024-1-1',
+          endDate: '20240102',
+        }),
+      );
+      expect(regionBlank.isError).not.toBe(true);
+      expect(regionBlank.structuredContent).toMatchObject({
+        dataset: null,
+        request: {
+          temporalResolution: 'daily',
+          community: 'RE',
+          units: 'metric',
+          timeStandard: 'LST',
+          startDate: '2024-01-01',
+          endDate: '2024-01-02',
+        },
+      });
+      expect(text(regionBlank)).toContain('daily');
+
+      reply = () => Response.json(point());
+      const compareBlank = await settle(
+        runRaw(compareLocationsTool, {
+          locations,
+          temporalResolution: '',
+          community: '',
+          units: '',
+          timeStandard: '',
+          canvas_id: '',
+          windSurface: '',
+          windElevation: '',
+          siteElevation: '',
+          startYear: '',
+          endYear: '',
+          sort: { parameter: '', direction: '' },
+          selection,
+        }),
+      );
+      expect(compareBlank.isError).not.toBe(true);
+      expect(compareBlank.structuredContent).toMatchObject({
+        dataset: null,
+        sort: null,
+        request: {
+          temporalResolution: 'climatology',
+          community: 'RE',
+          units: 'metric',
+          timeStandard: 'LST',
+        },
+      });
+      expect(text(compareBlank)).toContain('climatology');
+
+      /** Stringified blank sort also normalizes to undefined. */
+      const stringifiedBlankSort = await settle(
+        runRaw(compareLocationsTool, {
+          locations,
+          selection,
+          sort: '{"parameter":"","direction":""}',
+        }),
+      );
+      expect(stringifiedBlankSort.isError).not.toBe(true);
+      expect(stringifiedBlankSort.structuredContent).toMatchObject({ sort: null });
+
+      /** Reject malformed sort variants, whitespace-only optional fields, mismatched windows, and blank required fields. */
+      const invalidCalls: Array<[Parameters<typeof runRaw>[0], unknown]> = [
+        [compareLocationsTool, { locations, selection, sort: { parameter: 'T2M', direction: '' } }],
+        [
+          compareLocationsTool,
+          { locations, selection, sort: { parameter: '', direction: 'desc' } },
+        ],
+        [
+          compareLocationsTool,
+          { locations, selection, sort: { parameter: '', direction: '', extra: 1 } },
+        ],
+        [compareLocationsTool, { locations, selection, sort: { parameter: ' ', direction: ' ' } }],
+        [compareLocationsTool, { locations, selection, sort: {} }],
+        [compareLocationsTool, { locations, selection, sort: '' }],
+        [compareLocationsTool, { locations, selection, temporalResolution: ' ' }],
+        [
+          compareLocationsTool,
+          {
+            locations,
+            selection,
+            temporalResolution: '',
+            startDate: '2024-01-01',
+            endDate: '2024-01-02',
+          },
+        ],
+        [
+          compareLocationsTool,
+          {
+            locations: [
+              { latitude: 40, longitude: -120, label: '' },
+              { latitude: 41, longitude: -120, label: 'b' },
+            ],
+            selection,
+          },
+        ],
+        [getRegionTool, { ...region, temporalResolution: ' ' }],
+        [
+          getRegionTool,
+          {
+            latitudeMin: 40,
+            latitudeMax: 42,
+            longitudeMin: -122,
+            longitudeMax: -120,
+            parameter: 'T2M',
+            temporalResolution: '',
+            startYear: 2024,
+            endYear: 2024,
+          },
+        ],
+        [getRegionTool, { ...region, parameter: '' }],
+        [getRegionTool, { ...region, canvas_id: '   ' }],
+        [getRegionTool, { ...region, community: '   ' }],
+      ];
+
+      const beforeFetches = fetcher.mock.calls.length;
+      for (const [toolDef, args] of invalidCalls) {
+        const res = await runRaw(toolDef, args);
+        expect(res.isError, `${toolDef.name} ${JSON.stringify(args)}`).toBe(true);
+        expect(res.structuredContent, `${toolDef.name} ${JSON.stringify(args)}`).toMatchObject({
+          error: { data: { reason: 'invalid_arguments' } },
+        });
+      }
+      expect(fetcher.mock.calls).toHaveLength(beforeFetches);
+    });
+
+    it('keeps canvas_id: "" inline under DuckDB without staging or canvas_not_found (#55 + #56)', async () => {
+      const native = await nativeFixture();
+      try {
+        reply = () => Response.json(point());
+        const res = await settle(
+          runRaw(compareLocationsTool, {
+            locations,
+            selection,
+            canvas_id: '',
+          }),
+        );
+        expect(res.isError).not.toBe(true);
+        expect(res.structuredContent).toMatchObject({ dataset: null });
+      } finally {
+        await native.close();
+      }
     });
   });
 });

@@ -26,27 +26,35 @@ export function formatFaithfully(value: object) {
     if (Array.isArray(item)) {
       const first = item[0];
       if (first !== null && typeof first === 'object' && !Array.isArray(first)) {
-        const columns = Object.keys(first);
+        const definedKeys = (row: object) =>
+          Object.keys(row).filter((key) => (row as Record<string, unknown>)[key] !== undefined);
+        const columns = definedKeys(first);
         if (
+          columns.length > 0 &&
           item.every(
             (row) =>
               row !== null &&
               typeof row === 'object' &&
               !Array.isArray(row) &&
-              JSON.stringify(Object.keys(row)) === JSON.stringify(columns),
+              JSON.stringify(definedKeys(row)) === JSON.stringify(columns),
           )
         ) {
-          return `Records with ordered columns ${render(columns)}\n\n[\n${item.map((row) => `[${Object.values(row).map(render).join(', ')}]`).join(',\n')}\n]`;
+          return `Records with ordered columns ${render(columns)}\n\n[\n${item
+            .map(
+              (row) =>
+                `[${columns.map((key) => render((row as Record<string, unknown>)[key])).join(', ')}]`,
+            )
+            .join(',\n')}\n]`;
         }
       }
       return item.length ? `[${item.map(render).join(', ')}]` : '[]';
     }
-    if (item !== null && typeof item === 'object')
-      return Object.keys(item).length
-        ? `{\n${Object.entries(item)
-            .map(([key, child]) => `${literal(key)}: ${render(child)}`)
-            .join('\n\n')}\n}`
+    if (item !== null && typeof item === 'object') {
+      const entries = Object.entries(item).filter(([, child]) => child !== undefined);
+      return entries.length
+        ? `{\n${entries.map(([key, child]) => `${literal(key)}: ${render(child)}`).join('\n\n')}\n}`
         : '{}';
+    }
     return JSON.stringify(item);
   };
   return [

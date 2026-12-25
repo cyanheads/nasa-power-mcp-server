@@ -3,28 +3,25 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatFaithfully } from '@/services/canvas/format.js';
-import { CompareRequestSchema, RECOVERIES } from '@/services/power/index.js';
+import { CompareRequestSchema, optionalBlank, RECOVERIES } from '@/services/power/index.js';
 import { ComparisonOutputSchema, presentComparison } from './comparison-contracts.js';
+
+const compareCanvasId = optionalBlank(
+  CanvasIdSchema.optional(),
+  'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting comparisons onto that canvas for SQL joins',
+);
 
 /** Compare sites without inventing scientific rankings or unit conversions. */
 export const compareLocationsTool = tool('nasa_power_compare_locations', {
   title: 'Compare NASA POWER locations',
   description:
-    'Compare 2–20 labeled coordinates with a shared parameter selection and window; climatology is the default resolution. One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in deferredLocations, ready to send as locations in a second call. Duplicate labels retain separate input-position identities. Returns per-site provenance and valid-only annual/seasonal summaries; operational site failures preserve successes. Optional numeric sort uses observation means, monthly annual records or climatology ANN, with nulls last and stable ties; differing or unknown units cannot sort. Oversized observations and summaries stage completely; summaryDatasets handles and summaryIndex preserve complete ordered summary arrays.',
+    'Compare 2–20 labeled coordinates with a shared parameter selection and window; climatology is the default resolution. One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in deferredLocations, ready to send as locations in a second call. Duplicate labels retain separate input-position identities. Returns per-site provenance and valid-only annual/seasonal summaries; operational site failures preserve successes. Optional numeric sort uses observation means, monthly annual records or climatology ANN, with nulls last and stable ties; differing or unknown units cannot sort. Oversized observations and summaries, or any call supplying a live canvas_id under DuckDB, stage completely; summaryDatasets handles and summaryIndex preserve complete ordered summary arrays.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.discriminatedUnion('temporalResolution', [
-    CompareRequestSchema.options[0].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
-    CompareRequestSchema.options[1].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
-    CompareRequestSchema.options[2].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
-    CompareRequestSchema.options[3].extend({
-      canvas_id: CanvasIdSchema.optional().describe('Reuse an explicit canvas token for staging'),
-    }),
+    CompareRequestSchema.options[0].extend({ canvas_id: compareCanvasId }),
+    CompareRequestSchema.options[1].extend({ canvas_id: compareCanvasId }),
+    CompareRequestSchema.options[2].extend({ canvas_id: compareCanvasId }),
+    CompareRequestSchema.options[3].extend({ canvas_id: compareCanvasId }),
   ]),
   output: ComparisonOutputSchema,
   enrichment: {
@@ -32,7 +29,7 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       .string()
       .optional()
       .describe(
-        'Which input positions were deferred, and how to send deferredLocations as the next call',
+        'Non-fatal guidance, such as deferred input locations, parameter aliasing (PRECTOT to PRECTOTCORR), UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
       ),
   },
   errors: [
@@ -66,6 +63,7 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       recovery:
         'Wait for the reported retry delay before repeating this request; reuse an existing result when possible.',
       thrownBy: 'service',
+      retryable: true,
     },
     {
       reason: 'request_queue_full',

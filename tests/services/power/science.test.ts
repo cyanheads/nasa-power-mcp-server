@@ -10,7 +10,8 @@ import {
   parsePeriod,
   RegionPayloadSchema,
 } from '@/services/power/normalize.js';
-import { compareDatasets, summarizeBuckets } from '@/services/power/summarize.js';
+import { presetParameters } from '@/services/power/presets.js';
+import { summarizeBuckets } from '@/services/power/summarize.js';
 import {
   CompareRequestSchema,
   isDate,
@@ -104,7 +105,7 @@ describe('scientific contracts', () => {
       }
     }
   });
-  it.each(['T_ZONES', 'TM_ZONES'])(
+  it.each(['T_ZONES', 'TM_ZONES', 'H_ZONES'])(
     'retains numeric %s categories and excludes every arithmetic path',
     (code) => {
       const source = payload({
@@ -131,9 +132,6 @@ describe('scientific contracts', () => {
       expect(summarizeBuckets(data, 'one').every((summary) => summary.parameter === 'T2M')).toBe(
         true,
       );
-      expect(compareDatasets([{ locationId: 'one', dataset: data }]).sortMetrics).toEqual([
-        { locationId: 'one', parameter: 'T2M', mean: 8 },
-      ]);
     },
   );
   it('keeps normalized output requests compact and explicitly typed', () => {
@@ -543,7 +541,7 @@ describe('scientific contracts', () => {
       summaries.find((summary) => summary.bucket === 'DJF' && summary.year === 2024),
     ).toMatchObject({ expectedPeriods: 91, windowClipped: true });
   });
-  it('keeps source annual distinct from monthly means and blocks unknown-unit sorting', () => {
+  it('keeps source annual distinct from monthly means', () => {
     const data = normalizePoint(
       payload({ T2M: { '202401': 1, '202402': 2, '202403': 3, '202413': 100 } }),
       request({
@@ -559,12 +557,6 @@ describe('scientific contracts', () => {
     expect(
       summarizeBuckets(data, 'one').find((summary) => summary.bucket === 'annual'),
     ).toMatchObject({ mean: 100, method: 'source_annual', complete: true });
-    expect(compareDatasets([{ locationId: 'one', dataset: data }]).sortMetrics[0]?.mean).toBe(100);
-    data.parameters[0] = { code: 'T2M', valueKind: 'number', extra: {} };
-    expect(compareDatasets([{ locationId: 'one', dataset: data }])).toMatchObject({
-      comparable: false,
-      sortMetrics: [{ mean: null }],
-    });
   });
   it.each([
     [
@@ -623,4 +615,261 @@ describe('scientific contracts', () => {
       expect(data.rows).toHaveLength(2);
     },
   );
+  it('characterizes daily extremes without statistic metadata and regional tracker numeric columns', () => {
+    const dailyData = normalizePoint(
+      payload({ T2M: { '19820101': 5 }, T2M_MAX: { '19820101': 10 } }),
+      request({ selection: { mode: 'parameters', parameters: ['T2M', 'T2M_MAX'] } }),
+      access,
+    );
+    expect(dailyData.parameters.find((p) => p.code === 'T2M_MAX')).not.toHaveProperty('statistic');
+
+    const tracker = normalizeRegion(
+      RegionPayloadSchema.parse({
+        type: 'FeatureCollection',
+        features: [payload({ SI_TRACKER_AVG_DUAL: { JAN: 4.5, ANN: 5.2 } })],
+        parameters: { SI_TRACKER_AVG_DUAL: { units: 'kW-hr/m^2/day' } },
+      }),
+      RegionRequestSchema.parse({
+        temporalResolution: 'climatology',
+        latitudeMin: 40,
+        latitudeMax: 42,
+        longitudeMin: -95,
+        longitudeMax: -93,
+        parameter: 'SI_TRACKER_AVG',
+      }),
+      access,
+    );
+    expect(tracker.parameters).toEqual([
+      expect.objectContaining({ code: 'SI_TRACKER_AVG_DUAL', valueKind: 'number' }),
+    ]);
+    expect(tracker.summaries).toHaveLength(2);
+  });
+  it('maps regional numeric orientation 1/0 to S/N, preserves fill as null, and rejects invalid numbers', () => {
+    const regional = normalizeRegion(
+      RegionPayloadSchema.parse({
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [36.5, -0.5, 2338.05] },
+            properties: {
+              parameter: {
+                SI_TILTED_AVG_OPTIMAL_ANG: { JAN: -23.0, APR: 11.0, MAY: -999, ANN: -0.5 },
+                SI_TILTED_AVG_OPTIMAL_ANG_ORT: { JAN: 1.0, APR: 0.0, MAY: -999, ANN: 1.0 },
+              },
+            },
+          },
+        ],
+        header: { fill_value: -999 },
+        parameters: {
+          SI_TILTED_AVG_OPTIMAL_ANG: { units: 'Degrees' },
+          SI_TILTED_AVG_OPTIMAL_ANG_ORT: { units: 'N/S Orientation' },
+        },
+      }),
+      RegionRequestSchema.parse({
+        temporalResolution: 'climatology',
+        latitudeMin: -1,
+        latitudeMax: 1,
+        longitudeMin: 36,
+        longitudeMax: 38,
+        parameter: 'SI_EF_TILTED_SURFACE',
+      }),
+      access,
+    );
+    expect(regional.rows.map((row) => row.SI_TILTED_AVG_OPTIMAL_ANG_ORT)).toEqual([
+      'S',
+      'N',
+      null,
+      'S',
+    ]);
+    expect(regional.rows.map((row) => row.SI_TILTED_AVG_OPTIMAL_ANG)).toEqual([
+      -23,
+      11,
+      null,
+      -0.5,
+    ]);
+    expect(regional.summaries.every((s) => s.parameter === 'SI_TILTED_AVG_OPTIMAL_ANG')).toBe(true);
+    expect(regional.omittedParameters).toEqual([]);
+
+    for (const invalid of [2, -1, 0.5]) {
+      expect(() =>
+        normalizeRegion(
+          RegionPayloadSchema.parse({
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [-94.5, 41.5] },
+                properties: { parameter: { SI_TILTED_AVG_OPTIMAL_ANG_ORT: { JAN: invalid } } },
+              },
+            ],
+            header: { fill_value: -999 },
+            parameters: { SI_TILTED_AVG_OPTIMAL_ANG_ORT: { units: 'N/S Orientation' } },
+          }),
+          RegionRequestSchema.parse({
+            temporalResolution: 'climatology',
+            latitudeMin: 41,
+            latitudeMax: 43,
+            longitudeMin: -95,
+            longitudeMax: -93,
+            parameter: 'SI_EF_TILTED_SURFACE',
+          }),
+          access,
+        ),
+      ).toThrow('Unexpected orientation value');
+    }
+    expect(() =>
+      normalizeRegion(
+        {
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: [-94.5, 41.5] },
+              properties: { parameter: { SI_TILTED_AVG_OPTIMAL_ANG_ORT: { JAN: Number.NaN } } },
+            },
+          ],
+          header: { fill_value: -999 },
+          parameters: { SI_TILTED_AVG_OPTIMAL_ANG_ORT: { units: 'N/S Orientation' } },
+        },
+        RegionRequestSchema.parse({
+          temporalResolution: 'climatology',
+          latitudeMin: 41,
+          latitudeMax: 43,
+          longitudeMin: -95,
+          longitudeMax: -93,
+          parameter: 'SI_EF_TILTED_SURFACE',
+        }),
+        access,
+      ),
+    ).toThrow('Unexpected orientation value');
+  });
+  it('classifies any parameter with units zones as categorical', () => {
+    const source = payload({ CUSTOM_ZONE: { ANN: 4 } });
+    source.parameters = { CUSTOM_ZONE: { units: 'zones' } };
+    const data = normalizePoint(
+      source,
+      request({
+        temporalResolution: 'climatology',
+        startDate: undefined,
+        endDate: undefined,
+        selection: { mode: 'parameters', parameters: ['CUSTOM_ZONE'] },
+      }),
+      access,
+    );
+    expect(data.parameters).toEqual([
+      expect.objectContaining({ code: 'CUSTOM_ZONE', valueKind: 'categorical', units: 'zones' }),
+    ]);
+    expect(data.summaries).toEqual([]);
+  });
+  it('expands monthly agroclimatology to 9 codes while keeping hourly 5, daily 7 and climatology 7', () => {
+    expect(presetParameters('agroclimatology', 'hourly')).toEqual([
+      'T2M',
+      'PRECTOTCORR',
+      'GWETROOT',
+      'GWETPROF',
+      'ALLSKY_SFC_SW_DWN',
+    ]);
+    expect(presetParameters('agroclimatology', 'daily')).toEqual([
+      'T2M',
+      'PRECTOTCORR',
+      'GWETROOT',
+      'GWETPROF',
+      'ALLSKY_SFC_SW_DWN',
+      'T2M_MAX',
+      'T2M_MIN',
+    ]);
+    expect(presetParameters('agroclimatology', 'monthly')).toEqual([
+      'T2M',
+      'PRECTOTCORR',
+      'GWETROOT',
+      'GWETPROF',
+      'ALLSKY_SFC_SW_DWN',
+      'T2M_MAX',
+      'T2M_MIN',
+      'T2M_MAX_AVG',
+      'T2M_MIN_AVG',
+    ]);
+    expect(presetParameters('agroclimatology', 'climatology')).toEqual([
+      'T2M',
+      'PRECTOTCORR',
+      'GWETROOT',
+      'GWETPROF',
+      'ALLSKY_SFC_SW_DWN',
+      'T2M_MAX',
+      'T2M_MIN',
+    ]);
+  });
+
+  it('characterizes output request schemas as strictly typed and JSON-Schema serializable on io: output', () => {
+    const outputSchemas = [
+      PowerDatasetSchema.shape.request,
+      z.object({ community: PowerDatasetSchema.shape.request.shape.community }),
+    ];
+    for (const schema of outputSchemas) {
+      expect(() => z.toJSONSchema(schema, { io: 'output' })).not.toThrow();
+    }
+    expect(PowerDatasetSchema.shape.request.shape.community.safeParse('').success).toBe(false);
+    expect(PowerDatasetSchema.shape.request.shape.temporalResolution.safeParse('').success).toBe(
+      false,
+    );
+  });
+
+  it('normalizes blank temporalResolution to the branch default on PowerRequestSchema, RegionRequestSchema, and CompareRequestSchema (#56)', () => {
+    expect(
+      PowerRequestSchema.parse({
+        temporalResolution: '',
+        latitude: 42,
+        longitude: -93,
+        startDate: '2024-01-01',
+        endDate: '2024-01-02',
+        community: '',
+        units: '',
+        timeStandard: '',
+        siteElevation: '',
+        windElevation: '',
+        windSurface: '',
+      }),
+    ).toMatchObject({
+      temporalResolution: 'daily',
+      community: 'RE',
+      units: 'metric',
+      timeStandard: 'LST',
+    });
+    expect(
+      RegionRequestSchema.parse({
+        temporalResolution: '',
+        latitudeMin: 40,
+        latitudeMax: 42,
+        longitudeMin: -95,
+        longitudeMax: -93,
+        parameter: 'T2M',
+        startDate: '2024-01-01',
+        endDate: '2024-01-02',
+        community: '',
+        units: '',
+        timeStandard: '',
+      }),
+    ).toMatchObject({
+      temporalResolution: 'daily',
+      community: 'RE',
+      units: 'metric',
+      timeStandard: 'LST',
+    });
+    expect(
+      CompareRequestSchema.parse({
+        temporalResolution: '',
+        locations: [
+          { latitude: 40, longitude: -95, label: 'A' },
+          { latitude: 41, longitude: -94, label: 'B' },
+        ],
+        sort: { parameter: '', direction: '' },
+        startYear: '',
+        endYear: '',
+      }),
+    ).toMatchObject({
+      temporalResolution: 'climatology',
+      community: 'RE',
+    });
+  });
 });

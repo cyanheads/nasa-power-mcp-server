@@ -5,6 +5,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { POWER_LIMITS } from '@/config/server-config.js';
 import { formatFaithfully } from '@/services/canvas/format.js';
 import { getCanvasService, QueryResultSchema } from '@/services/canvas/index.js';
+import { optionalBlankNumber } from '@/services/power/index.js';
 
 export const dataframeQueryTool = tool('nasa_power_dataframe_query', {
   title: 'Query staged POWER observations',
@@ -18,12 +19,10 @@ export const dataframeQueryTool = tool('nasa_power_dataframe_query', {
       .min(1)
       .max(POWER_LIMITS.sqlCharacters)
       .describe('One read-only SELECT, at most 16,384 characters'),
-    rowLimit: z
-      .number()
-      .int()
-      .min(1)
-      .default(100)
-      .describe('Positive maximum row count; values above 1,000 use an effective cap of 1,000'),
+    rowLimit: optionalBlankNumber(
+      z.number().int().min(1).default(100),
+      'Positive maximum row count; values above 1,000 use an effective cap of 1,000',
+    ),
   }),
   output: QueryResultSchema,
   enrichment: {

@@ -3,7 +3,14 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import { getServerConfig, POWER_LIMITS } from '@/config/server-config.js';
 import { formatFaithfully } from '@/services/canvas/format.js';
-import { PRESETS, presetParameters, TILTED_ALIAS, WIND_SURFACES } from '@/services/power/index.js';
+import {
+  optionalBlank,
+  PRESETS,
+  presetParameters,
+  type Resolution,
+  TILTED_ALIAS,
+  WIND_SURFACES,
+} from '@/services/power/index.js';
 
 const TopicSchema = z
   .enum(['presets', 'communities', 'coverage', 'missing_data', 'wind_surfaces', 'dataframes'])
@@ -27,7 +34,7 @@ const EntrySchema = z.object({
   canvasTtlInMs: z.number().optional().describe('Sliding canvas TTL in milliseconds'),
   absoluteLifetimeInMs: z.number().optional().describe('Absolute canvas lifetime in milliseconds'),
 });
-const allResolutions = ['hourly', 'daily', 'monthly', 'climatology'];
+const allResolutions: Resolution[] = ['hourly', 'daily', 'monthly', 'climatology'];
 
 /** Explain choices without fetching source observations. */
 export const listReferenceTool = tool('nasa_power_list_reference', {
@@ -35,7 +42,9 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
   description:
     'Explain exact presets, communities and units, source coverage, missing values, wind corrections or current dataframe availability. Choose topic presets before a producing call, or coverage when revising a date window. Reference entries include public documentation and verification dates.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-  input: z.strictObject({ topic: TopicSchema.default('presets') }),
+  input: z.strictObject({
+    topic: optionalBlank(TopicSchema.default('presets'), 'Reference topic'),
+  }),
   output: z.object({
     topic: TopicSchema,
     verifiedOn: z.string().describe('Date the source reference was verified'),
@@ -51,18 +60,20 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
     if (topic === 'presets') {
       for (const code of Object.keys(PRESETS) as (keyof typeof PRESETS)[])
         for (const resolutions of code === 'agroclimatology'
-          ? [['hourly'], allResolutions.slice(1)]
+          ? ([['hourly'], ['daily', 'climatology'], ['monthly']] as const)
           : [code === 'building_hvac' ? allResolutions.slice(1) : allResolutions])
           entries.push({
             code,
-            parameters: presetParameters(code, resolutions.includes('hourly') ? 'hourly' : 'daily'),
-            resolutions,
+            parameters: presetParameters(code, resolutions[0] ?? 'daily'),
+            resolutions: [...resolutions],
             description:
               code === 'water_balance'
                 ? 'Related precipitation, evapotranspiration and soil-wetness observations; incompatible units prohibit direct subtraction.'
-                : code === 'agroclimatology' && resolutions[0] !== 'hourly'
-                  ? 'Includes source-period maximum and minimum temperature; monthly and climatology extremes are source aggregates, not reconstructed daily records or calculated growing degree days. Growing degree days (GDD*) are served at daily resolution only; sum the daily values for a monthly or seasonal total.'
-                  : 'Exact parameter group, validated against the selected community/resolution dictionary at retrieval.',
+                : code === 'agroclimatology' && resolutions[0] === 'monthly'
+                  ? 'Includes period-record temperature extremes (T2M_MAX, T2M_MIN) and monthly means of daily highs/lows (T2M_MAX_AVG, T2M_MIN_AVG; average these across years for typical daily highs/lows, since no climatology code returns them). Annual YYYY13 T2M_MAX_AVG/T2M_MIN_AVG rows are day-weighted means of monthly extremes. Growing degree days (GDD*) are served at daily resolution only; sum the daily values for a monthly or seasonal total.'
+                  : code === 'agroclimatology' && resolutions[0] !== 'hourly'
+                    ? 'Adds T2M_MAX and T2M_MIN; at climatology these are single-day period records across all years, not typical daily highs/lows (average monthly T2M_MAX_AVG and T2M_MIN_AVG across years instead; no climatology code returns them). Growing degree days (GDD*) are served at daily resolution only; sum the daily values for a monthly or seasonal total.'
+                    : 'Exact parameter group, validated against the selected community/resolution dictionary at retrieval.',
           });
       entries.push({
         code: TILTED_ALIAS,
@@ -138,6 +149,8 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
       guidance.push(
         'Daily and hourly windows end at the current UTC date, monthly windows at the current month, and climatology at the end year its product configuration reports; a refused window states the range in force.',
         'Recent records can be missing because release latency differs by product; current dates are allowed without guaranteeing valid observations.',
+        'IMERG (daily, monthly, climatology) and TEMPO (hourly) parameters are served only in UTC; requesting them under the default LST time standard returns fill values.',
+        'Recent months may use interim sources: GEOSIT (near-real-time meteorology, overwritten when MERRA-2 arrives) and FLASHFLUX (interim solar, not climate quality, replaced when CERES SYN1deg arrives).',
         'Monthly annual keys and climatology ANN remain separate from monthly records. Custom point climatology years must be paired, span at least two calendar years and end within current product configuration. Regional climatology accepts no year fields and reports its precomputed source period; use nasa_power_get_climatology for custom point years.',
       );
     } else if (topic === 'missing_data') {
@@ -163,7 +176,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
         },
       );
       guidance.push(
-        'No complete requested calendar is synthesized. All-null statistics remain null. Annual records never enter monthly means; orientation strings and categorical T_ZONES/TM_ZONES codes have no arithmetic summaries or numeric comparison sort metrics. Climate-zone codes remain numeric in observations and SQL.',
+        'No complete requested calendar is synthesized. All-null statistics remain null. Annual records never enter monthly means; orientation strings and categorical T_ZONES/TM_ZONES/H_ZONES codes have no arithmetic summaries or numeric comparison sort metrics. Climate-zone codes remain numeric in observations and SQL.',
       );
     } else if (topic === 'wind_surfaces') {
       for (const [code, description] of Object.entries(WIND_SURFACES))
@@ -213,7 +226,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
     }
     return {
       topic,
-      verifiedOn: '2026-12-23',
+      verifiedOn: '2026-12-25',
       documentationUrls: [
         'https://power.larc.nasa.gov/docs/services/api/',
         'https://power.larc.nasa.gov/docs/methodology/',

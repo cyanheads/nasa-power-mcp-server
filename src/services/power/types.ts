@@ -111,16 +111,67 @@ export function isDate(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && normalizeDate(value) === value;
 }
 
+/** Drop own keys whose value is `undefined` so blank-omitted fields match truly absent keys. */
+function stripUndefined<T extends Record<string, unknown>>(record: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as T;
+}
+
 /** Normalize date-window fields (`startDate`, `endDate`) to padded `YYYY-MM-DD` when present. */
 export function normalizeDateWindow<T extends { temporalResolution: Resolution }>(request: T): T {
-  if (request.temporalResolution !== 'hourly' && request.temporalResolution !== 'daily')
-    return request;
-  const dated = request as T & { startDate: string; endDate: string };
+  const cleaned = stripUndefined(request as Record<string, unknown>) as T;
+  if (cleaned.temporalResolution !== 'hourly' && cleaned.temporalResolution !== 'daily')
+    return cleaned;
+  const dated = cleaned as T & { startDate: string; endDate: string };
   return {
     ...dated,
     startDate: normalizeDate(dated.startDate) ?? dated.startDate,
     endDate: normalizeDate(dated.endDate) ?? dated.endDate,
   };
+}
+
+/** Map an empty form-client string to `undefined` while leaving whitespace strings untouched. */
+export function optionalBlank<T extends z.ZodType>(schema: T, description: string) {
+  return z.preprocess((value) => (value === '' ? undefined : value), schema).describe(description);
+}
+
+/**
+ * Map an empty form-client string to `undefined` and preserve framework `string_as_number`
+ * parsing (trimmed finite decimal strings where `String(n) === trimmed`), which `z.preprocess`
+ * otherwise bypasses.
+ */
+function parseOptionalNumericInput(value: unknown): unknown {
+  if (value === '') return undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length > 0) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && String(parsed) === trimmed) return parsed;
+    }
+  }
+  return value;
+}
+
+/** Wrap an optional or defaulted numeric input field so `""` omits it and decimal strings parse. */
+export function optionalBlankNumber<T extends z.ZodType>(schema: T, description: string) {
+  return z.preprocess(parseOptionalNumericInput, schema).describe(description);
+}
+
+/** True only for a form-client blank sort `{ parameter: '', direction: '' }` with no extra keys. */
+function isBlankSort(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 2) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    Object.hasOwn(record, 'parameter') &&
+    Object.hasOwn(record, 'direction') &&
+    record.parameter === '' &&
+    record.direction === ''
+  );
 }
 
 const date = z
@@ -132,33 +183,37 @@ const date = z
   )
   .describe('Inclusive Gregorian date in YYYY-MM-DD, YYYY-M-D or YYYYMMDD format');
 const year = z.number().int().min(1981).max(9999).describe('Calendar year');
+const UNITS_DESCRIPTION = 'Requested units mode; response units remain authoritative';
+const TIME_STANDARD_DESCRIPTION =
+  'Local solar time or UTC; IMERG and TEMPO parameters are served only in UTC and return fill values under LST';
+const SITE_ELEVATION_DESCRIPTION =
+  'Site elevation in meters; supplying it adds PSC to the effective parameter selection';
+const WIND_ELEVATION_DESCRIPTION =
+  'Wind correction height in meters; requires windSurface and adds WSC to the effective parameter selection';
+const WIND_SURFACE_DESCRIPTION =
+  'Wind surface paired with windElevation; airport_ice and airport ice alias airportice';
+const SORT_DESCRIPTION = 'Optional comparable annual or observation mean sort';
+
 const common = {
   community: CommunitySchema.default('RE'),
-  units: z
-    .enum(['metric', 'imperial'])
-    .default('metric')
-    .describe('Requested units mode; response units remain authoritative'),
-  timeStandard: z.enum(['LST', 'UTC']).default('LST').describe('Local solar time or UTC'),
+  units: z.enum(['metric', 'imperial']).default('metric').describe(UNITS_DESCRIPTION),
+  timeStandard: z.enum(['LST', 'UTC']).default('LST').describe(TIME_STANDARD_DESCRIPTION),
+};
+const commonInput = {
+  community: optionalBlank(
+    CommunitySchema.default('RE'),
+    'NASA community controlling parameter units',
+  ),
+  units: optionalBlank(common.units, UNITS_DESCRIPTION),
+  timeStandard: optionalBlank(common.timeStandard, TIME_STANDARD_DESCRIPTION),
 };
 const point = {
   ...common,
   latitude,
   longitude,
   selection: SelectionSchema.default({ mode: 'preset', preset: 'solar_pv' }),
-  siteElevation: z
-    .number()
-    .optional()
-    .describe(
-      'Site elevation in meters; supplying it adds PSC to the effective parameter selection',
-    ),
-  windElevation: z
-    .number()
-    .min(10)
-    .max(300)
-    .optional()
-    .describe(
-      'Wind correction height in meters; requires windSurface and adds WSC to the effective parameter selection',
-    ),
+  siteElevation: z.number().optional().describe(SITE_ELEVATION_DESCRIPTION),
+  windElevation: z.number().min(10).max(300).optional().describe(WIND_ELEVATION_DESCRIPTION),
   windSurface: z
     .enum([
       ...(Object.keys(WIND_SURFACES) as (keyof typeof WIND_SURFACES)[]),
@@ -166,9 +221,14 @@ const point = {
       'airport ice',
     ])
     .optional()
-    .describe(
-      'Wind surface paired with windElevation; airport_ice and airport ice alias airportice',
-    ),
+    .describe(WIND_SURFACE_DESCRIPTION),
+};
+const pointInput = {
+  ...point,
+  ...commonInput,
+  siteElevation: optionalBlankNumber(point.siteElevation, SITE_ELEVATION_DESCRIPTION),
+  windElevation: optionalBlankNumber(point.windElevation, WIND_ELEVATION_DESCRIPTION),
+  windSurface: optionalBlank(point.windSurface, WIND_SURFACE_DESCRIPTION),
 };
 const windows = {
   hourly: {
@@ -177,7 +237,11 @@ const windows = {
     endDate: date,
   },
   daily: {
-    temporalResolution: z.literal('daily').default('daily').describe('Daily observations'),
+    temporalResolution: z
+      .literal(['daily', ''])
+      .default('daily')
+      .transform((value): 'daily' => (value === '' ? 'daily' : value))
+      .describe('Daily observations'),
     startDate: date,
     endDate: date,
   },
@@ -188,18 +252,18 @@ const windows = {
   },
   climatology: {
     temporalResolution: z.literal('climatology').describe('Monthly and annual climatology'),
-    startYear: year.optional(),
-    endYear: year.optional(),
+    startYear: optionalBlankNumber(year.optional(), 'Calendar year'),
+    endYear: optionalBlankNumber(year.optional(), 'Calendar year'),
   },
 };
 /** Strict point request retaining resolution/window discrimination. */
 export const PowerRequestSchema = z.discriminatedUnion('temporalResolution', [
   z
-    .strictObject({ ...point, ...windows.hourly, selection: hourlySelection })
+    .strictObject({ ...pointInput, ...windows.hourly, selection: hourlySelection })
     .describe('Hourly point request'),
-  z.strictObject({ ...point, ...windows.daily }).describe('Daily point request'),
-  z.strictObject({ ...point, ...windows.monthly }).describe('Monthly point request'),
-  z.strictObject({ ...point, ...windows.climatology }).describe('Climatology point request'),
+  z.strictObject({ ...pointInput, ...windows.daily }).describe('Daily point request'),
+  z.strictObject({ ...pointInput, ...windows.monthly }).describe('Monthly point request'),
+  z.strictObject({ ...pointInput, ...windows.climatology }).describe('Climatology point request'),
 ]);
 export type PowerRequest = z.infer<typeof PowerRequestSchema>;
 const region = {
@@ -212,13 +276,17 @@ const region = {
     'One code from nasa_power_search_parameters for the selected community and temporalResolution; point corrections PSC/WSC are unsupported',
   ),
 };
+const regionInput = {
+  ...region,
+  ...commonInput,
+};
 /** Region requests intentionally exclude point-only correction fields. */
 export const RegionRequestSchema = z.discriminatedUnion('temporalResolution', [
-  z.strictObject({ ...region, ...windows.daily }).describe('Daily regional request'),
-  z.strictObject({ ...region, ...windows.monthly }).describe('Monthly regional request'),
+  z.strictObject({ ...regionInput, ...windows.daily }).describe('Daily regional request'),
+  z.strictObject({ ...regionInput, ...windows.monthly }).describe('Monthly regional request'),
   z
     .strictObject(
-      { ...region, temporalResolution: windows.climatology.temporalResolution },
+      { ...regionInput, temporalResolution: windows.climatology.temporalResolution },
       {
         error: (issue) =>
           issue.code === 'unrecognized_keys' &&
@@ -230,7 +298,7 @@ export const RegionRequestSchema = z.discriminatedUnion('temporalResolution', [
     .describe('Precomputed regional climatology; use point climatology for custom years'),
 ]);
 export type RegionRequest = z.infer<typeof RegionRequestSchema>;
-const { latitude: _lat, longitude: _lon, ...comparisonShared } = point;
+const { latitude: _lat, longitude: _lon, ...comparisonShared } = pointInput;
 /** One labeled comparison coordinate, accepted, echoed and deferred in the same shape. */
 export const ComparisonLocationSchema = z
   .strictObject({
@@ -239,6 +307,15 @@ export const ComparisonLocationSchema = z
     label: z.string().min(1).max(120).describe('Verbatim caller label'),
   })
   .describe('One labeled coordinate in stable input order');
+const sortOutput = z
+  .strictObject({
+    parameter: CodeSchema.describe(
+      'Selected numeric parameter code to sort; units must be known and identical across successful locations',
+    ),
+    direction: z.enum(['asc', 'desc']).describe('Numeric sort direction'),
+  })
+  .optional()
+  .describe(SORT_DESCRIPTION);
 const comparison = {
   ...comparisonShared,
   locations: z
@@ -249,14 +326,8 @@ const comparison = {
       'Locations in stable input order. One call compares the first 10 (the first 9 when 11 arrive) and returns the rest as deferredLocations',
     ),
   sort: z
-    .strictObject({
-      parameter: CodeSchema.describe(
-        'Selected numeric parameter code to sort; units must be known and identical across successful locations',
-      ),
-      direction: z.enum(['asc', 'desc']).describe('Numeric sort direction'),
-    })
-    .optional()
-    .describe('Optional comparable annual or observation mean sort'),
+    .preprocess((value) => (isBlankSort(value) ? undefined : value), sortOutput)
+    .describe(SORT_DESCRIPTION),
 };
 /** Comparison orchestration contract, separate from the point service. */
 export const CompareRequestSchema = z.discriminatedUnion('temporalResolution', [
@@ -276,8 +347,9 @@ export const CompareRequestSchema = z.discriminatedUnion('temporalResolution', [
       ...comparison,
       ...windows.climatology,
       temporalResolution: z
-        .literal('climatology')
+        .literal(['climatology', ''])
         .default('climatology')
+        .transform((value): 'climatology' => (value === '' ? 'climatology' : value))
         .describe('Climatology comparison'),
     })
     .describe('Climatology comparison request'),
@@ -333,7 +405,7 @@ export const NormalizedCompareRequestSchema = z.object({
     .min(2)
     .max(POWER_LIMITS.comparedLocations)
     .describe('Compared locations in input order; location_N is input position N'),
-  sort: comparison.sort,
+  sort: sortOutput,
 });
 /** Exact period classifications prevent annual/monthly mixing. */
 export const PeriodKindSchema = z
@@ -348,6 +420,12 @@ export const ParameterMetadataSchema = z.object({
   valueKind: z
     .enum(['number', 'categorical', 'orientation'])
     .describe('Numeric measurement, numeric category code or orientation text'),
+  statistic: z
+    .string()
+    .optional()
+    .describe(
+      'Period aggregation semantics for monthly and climatology whole-day extreme or range codes',
+    ),
   extra,
 });
 export type ParameterMetadata = z.infer<typeof ParameterMetadataSchema>;
@@ -619,16 +697,14 @@ const designYear = z.number().int().min(1000).max(9999);
 export const DesignConditionsRequestSchema = z.strictObject({
   latitude,
   longitude,
-  startYear: designYear
-    .optional()
-    .describe(
-      'First calendar year of the period; supply with endYear, or omit both for the full configured coverage',
-    ),
-  endYear: designYear
-    .optional()
-    .describe(
-      'Last calendar year of the period, inclusive; supply with startYear, or omit both for the full configured coverage',
-    ),
+  startYear: optionalBlankNumber(
+    designYear.optional(),
+    'First calendar year of the period; supply with endYear, or omit both for the full configured coverage',
+  ),
+  endYear: optionalBlankNumber(
+    designYear.optional(),
+    'Last calendar year of the period, inclusive; supply with startYear, or omit both for the full configured coverage',
+  ),
 });
 export type DesignConditionsRequest = z.infer<typeof DesignConditionsRequestSchema>;
 /** Indicators coverage drives year defaults and refusals; a configuration without it is a shape failure. */

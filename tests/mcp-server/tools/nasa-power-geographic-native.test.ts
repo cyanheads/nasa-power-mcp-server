@@ -18,7 +18,7 @@ import {
 import { PowerRequestSchema } from '@/services/power/types.js';
 import { nativeFixture } from '../../services/canvas/fixture.js';
 
-it.each(['T_ZONES', 'TM_ZONES'])(
+it.each(['T_ZONES', 'TM_ZONES', 'H_ZONES'])(
   'round-trips %s numeric codes, fills and absent keys through native SQL',
   async (code) => {
     const fixture = await nativeFixture();
@@ -372,6 +372,170 @@ it('stages every native-grid row while preserving typed cell identity and comple
     });
   } finally {
     source.dispose();
+    await fixture.close();
+  }
+}, 15_000);
+
+it('stages regional tilted-solar numeric 1/0 orientation as VARCHAR in DuckDB and excludes it from numeric summaries', async () => {
+  const fixture = await nativeFixture();
+  const periods = [
+    'JAN',
+    'FEB',
+    'MAR',
+    'APR',
+    'MAY',
+    'JUN',
+    'JUL',
+    'AUG',
+    'SEP',
+    'OCT',
+    'NOV',
+    'DEC',
+    'ANN',
+  ];
+  const captured = RegionPayloadSchema.parse({
+    type: 'FeatureCollection',
+    features: Array.from({ length: 30 }, (_, i) => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [-95 + (i % 6), 41 + Math.floor(i / 6), 300] },
+      properties: {
+        parameter: {
+          SI_TILTED_AVG_OPTIMAL: Object.fromEntries(periods.map((k) => [k, 4.6])),
+          SI_TILTED_AVG_OPTIMAL_ANG: Object.fromEntries(periods.map((k) => [k, 33.0])),
+          SI_TILTED_AVG_OPTIMAL_ANG_ORT: Object.fromEntries(
+            periods.map((k) => [k, k === 'ANN' && i === 0 ? -999 : k === 'APR' ? 0.0 : 1.0]),
+          ),
+        },
+      },
+    })),
+    header: { fill_value: -999 },
+    parameters: {
+      SI_TILTED_AVG_OPTIMAL: { units: 'kW-hr/m^2/day' },
+      SI_TILTED_AVG_OPTIMAL_ANG: { units: 'Degrees' },
+      SI_TILTED_AVG_OPTIMAL_ANG_ORT: { units: 'N/S Orientation' },
+    },
+  });
+  try {
+    const request = getRegionTool.input.parse({
+      temporalResolution: 'climatology',
+      latitudeMin: 41,
+      latitudeMax: 45,
+      longitudeMin: -95,
+      longitudeMax: -90,
+      parameter: 'SI_EF_TILTED_SURFACE',
+    });
+    const normalized = normalizeRegion(captured, request, {
+      endpointUrl: 'https://power.larc.nasa.gov/api/temporal/climatology/regional',
+      fetchedAt: '2026-12-25T00:00:00Z',
+      cacheHit: false,
+    });
+    const output = getRegionTool.output!.parse(
+      await fixture.service.present(normalized, undefined, fixture.ctx, 'nasa_power_get_region'),
+    );
+    expect(output.summaries.every((s) => s.parameter !== 'SI_TILTED_AVG_OPTIMAL_ANG_ORT')).toBe(
+      true,
+    );
+    const handle = output.dataset!;
+    expect(handle.columns).toContainEqual(
+      expect.objectContaining({
+        name: 'SI_TILTED_AVG_OPTIMAL_ANG_ORT',
+        type: 'VARCHAR',
+        valueKind: 'orientation',
+      }),
+    );
+    const queried = await fixture.service.query(
+      handle.canvas_id,
+      {
+        sql: `SELECT periodKey, SI_TILTED_AVG_OPTIMAL_ANG_ORT FROM ${handle.table} WHERE cellId = 'cell_1' AND periodKey IN ('JAN', 'APR', 'ANN') ORDER BY periodKey`,
+      },
+      fixture.ctx,
+    );
+    expect(queried.rows).toEqual([
+      { periodKey: 'ANN', SI_TILTED_AVG_OPTIMAL_ANG_ORT: null },
+      { periodKey: 'APR', SI_TILTED_AVG_OPTIMAL_ANG_ORT: 'N' },
+      { periodKey: 'JAN', SI_TILTED_AVG_OPTIMAL_ANG_ORT: 'S' },
+    ]);
+  } finally {
+    await fixture.close();
+  }
+}, 15_000);
+
+it('retains parameter statistic in staged-table provenance', async () => {
+  const fixture = await nativeFixture();
+  const captured = PointPayloadSchema.parse({
+    type: 'Feature',
+    geometry: { type: 'Point', coordinates: [-93.62, 42.02, 310] },
+    properties: {
+      parameter: {
+        T2M: Object.fromEntries(
+          Array.from({ length: 300 }, (_, i) => [
+            `${2000 + Math.floor(i / 12)}${String((i % 12) + 1).padStart(2, '0')}`,
+            10,
+          ]),
+        ),
+        T2M_MAX: Object.fromEntries(
+          Array.from({ length: 300 }, (_, i) => [
+            `${2000 + Math.floor(i / 12)}${String((i % 12) + 1).padStart(2, '0')}`,
+            25,
+          ]),
+        ),
+        T2M_MAX_AVG: Object.fromEntries(
+          Array.from({ length: 300 }, (_, i) => [
+            `${2000 + Math.floor(i / 12)}${String((i % 12) + 1).padStart(2, '0')}`,
+            18,
+          ]),
+        ),
+      },
+    },
+    header: { fill_value: -999 },
+    parameters: {
+      T2M: { units: 'C' },
+      T2M_MAX: { units: 'C' },
+      T2M_MAX_AVG: { units: 'C' },
+    },
+  });
+  try {
+    const normalized = normalizePoint(
+      captured,
+      PowerRequestSchema.parse({
+        temporalResolution: 'monthly',
+        latitude: 42.02,
+        longitude: -93.62,
+        startYear: 2000,
+        endYear: 2024,
+        selection: { mode: 'parameters', parameters: ['T2M', 'T2M_MAX', 'T2M_MAX_AVG'] },
+      }),
+      {
+        endpointUrl: 'https://power.larc.nasa.gov/api/temporal/monthly/point',
+        fetchedAt: '2026-12-25T00:00:00Z',
+        cacheHit: false,
+      },
+      { T2M: {}, T2M_MAX: {}, T2M_MAX_AVG: {} },
+    );
+    const output = PointOutputSchema.parse(
+      await fixture.service.present(
+        normalized,
+        undefined,
+        fixture.ctx,
+        'nasa_power_get_timeseries',
+      ),
+    );
+    const handle = output.dataset!;
+    const described = await fixture.service.describe(handle.canvas_id, {}, fixture.ctx);
+    expect(described.tables[0]?.provenance.envelope).toMatchObject({
+      parameters: [
+        expect.objectContaining({ code: 'T2M' }),
+        expect.objectContaining({
+          code: 'T2M_MAX',
+          statistic: expect.stringContaining('YYYY13'),
+        }),
+        expect.objectContaining({
+          code: 'T2M_MAX_AVG',
+          statistic: expect.stringContaining('day-weighted'),
+        }),
+      ],
+    });
+  } finally {
     await fixture.close();
   }
 }, 15_000);

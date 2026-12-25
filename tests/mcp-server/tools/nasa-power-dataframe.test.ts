@@ -251,4 +251,79 @@ describe('dataframe tool contract', () => {
         expect(text).toContain(value);
     }
   });
+
+  it('characterizes string/null rowLimit, blank/null describe table, and required canvas_id rejection', async () => {
+    const handle = await stage();
+    const strLimit = await runToolContract(dataframeQueryTool, {
+      canvas_id: handle.canvas_id,
+      sql: `SELECT T2M FROM ${handle.table}`,
+      rowLimit: '2',
+    } as unknown as Parameters<typeof runToolContract<typeof dataframeQueryTool>>[1]);
+    expect(strLimit.isError).not.toBe(true);
+    expect(strLimit.structuredContent).toMatchObject({ shownCount: 2, truncated: true });
+
+    const nullLimit = await runToolContract(dataframeQueryTool, {
+      canvas_id: handle.canvas_id,
+      sql: `SELECT T2M FROM ${handle.table}`,
+      rowLimit: null,
+    } as unknown as Parameters<typeof runToolContract<typeof dataframeQueryTool>>[1]);
+    expect(nullLimit.isError).not.toBe(true);
+    expect(nullLimit.structuredContent).toMatchObject({ shownCount: 100, truncated: true });
+
+    for (const table of ['', null]) {
+      const described = await runToolContract(dataframeDescribeTool, {
+        canvas_id: handle.canvas_id,
+        table,
+      } as unknown as Parameters<typeof runToolContract<typeof dataframeDescribeTool>>[1]);
+      expect(described.isError).not.toBe(true);
+      expect(described.structuredContent).toMatchObject({
+        canvas_id: handle.canvas_id,
+        tables: [expect.objectContaining({ table: handle.table })],
+      });
+    }
+
+    for (const bad of [
+      runToolContract(dataframeQueryTool, { canvas_id: '', sql: 'SELECT 1' }),
+      runToolContract(dataframeDescribeTool, { canvas_id: '' }),
+      runToolContract(dataframeDropTool, { canvas_id: '', table: handle.table }),
+      runToolContract(dataframeDropTool, { canvas_id: handle.canvas_id, table: '' }),
+    ]) {
+      const result = await bad;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+    }
+  });
+
+  it('treats blank rowLimit as omitted default 100 and rejects whitespace or non-canonical numeric strings (#56)', async () => {
+    const handle = await stage();
+    const blank = await runToolContract(dataframeQueryTool, {
+      canvas_id: handle.canvas_id,
+      sql: `SELECT T2M FROM ${handle.table}`,
+      rowLimit: '',
+    } as unknown as Parameters<typeof runToolContract<typeof dataframeQueryTool>>[1]);
+    expect(blank.isError).not.toBe(true);
+    expect(blank.structuredContent).toMatchObject({ shownCount: 100, truncated: true });
+
+    const spaced = await runToolContract(dataframeQueryTool, {
+      canvas_id: handle.canvas_id,
+      sql: `SELECT T2M FROM ${handle.table}`,
+      rowLimit: ' 3 ',
+    } as unknown as Parameters<typeof runToolContract<typeof dataframeQueryTool>>[1]);
+    expect(spaced.isError).not.toBe(true);
+    expect(spaced.structuredContent).toMatchObject({ shownCount: 3, truncated: true });
+
+    for (const bad of ['   ', '01', '1e2', '-0', '1.50', 'NaN', 'Infinity', 'abc', true, false]) {
+      const res = await runToolContract(dataframeQueryTool, {
+        canvas_id: handle.canvas_id,
+        sql: `SELECT T2M FROM ${handle.table}`,
+        rowLimit: bad,
+      } as unknown as Parameters<typeof runToolContract<typeof dataframeQueryTool>>[1]);
+      expect(res.isError, String(bad)).toBe(true);
+      expect(res.structuredContent, String(bad)).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+    }
+  });
 });

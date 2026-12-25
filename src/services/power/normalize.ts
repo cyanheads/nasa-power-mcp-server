@@ -9,6 +9,7 @@ import {
   isDate,
   JsonValueSchema,
   type ObservationRow,
+  type ParameterDictionary,
   type ParameterMetadata,
   type PowerDataset,
   type PowerMetadata,
@@ -160,7 +161,43 @@ function metadata(
     extra: { ...topExtra, header: headerExtra },
   };
 }
-function parameters(payload: PointPayload | RegionPayload): ParameterMetadata[] {
+const STATISTIC_SUFFIX = /^(.+?)(_MAX_AVG|_MIN_AVG|_MAX|_MIN|_RANGE)$/;
+const EXCLUDED_STATISTIC_BASE = /_(?:HR|\d{2})$/;
+
+function parameterStatistic(
+  code: string,
+  resolution: Resolution,
+  dictionary?: ParameterDictionary,
+): string | undefined {
+  if ((resolution !== 'monthly' && resolution !== 'climatology') || !dictionary) return undefined;
+  const [, base, suffix] = STATISTIC_SUFFIX.exec(code) ?? [];
+  if (!base || !suffix) return undefined;
+  if (EXCLUDED_STATISTIC_BASE.test(base) || !Object.hasOwn(dictionary, base)) return undefined;
+  if (resolution === 'monthly') {
+    if (suffix === '_MAX')
+      return 'Highest daily value in the month; annual YYYY13 row is the highest daily value over the year.';
+    if (suffix === '_MIN')
+      return 'Lowest daily value in the month; annual YYYY13 row is the lowest daily value over the year.';
+    if (suffix === '_MAX_AVG')
+      return "Mean of daily highs in month rows; annual YYYY13 row is the day-weighted mean of that year's monthly extremes.";
+    if (suffix === '_MIN_AVG')
+      return "Mean of daily lows in month rows; annual YYYY13 row is the day-weighted mean of that year's monthly extremes.";
+    return 'Mean daily range in month and annual rows.';
+  }
+  if (suffix === '_MAX') return 'Highest daily value over every year of the period.';
+  if (suffix === '_MIN') return 'Lowest daily value over every year of the period.';
+  if (suffix === '_MAX_AVG')
+    return `Mean across years of that month's extreme (ANN: mean across years of the annual extreme); for a typical daily high, average monthly ${code} across years instead.`;
+  if (suffix === '_MIN_AVG')
+    return `Mean across years of that month's extreme (ANN: mean across years of the annual extreme); for a typical daily low, average monthly ${code} across years instead.`;
+  return 'Mean daily range.';
+}
+
+function parameters(
+  payload: PointPayload | RegionPayload,
+  resolution: Resolution,
+  dictionary?: ParameterDictionary,
+): ParameterMetadata[] {
   const features = payload.type === 'FeatureCollection' ? payload.features : [payload];
   const codes = new Set(features.flatMap((feature) => Object.keys(feature.properties.parameter)));
   if (codes.size > POWER_LIMITS.columns)
@@ -172,16 +209,18 @@ function parameters(payload: PointPayload | RegionPayload): ParameterMetadata[] 
       (longname !== undefined && typeof longname !== 'string')
     )
       throw shapeError(`Invalid metadata for ${code}`);
+    const statistic = parameterStatistic(code, resolution, dictionary);
     return {
       code,
       ...(typeof units === 'string' ? { units } : {}),
       ...(typeof longname === 'string' ? { longName: longname } : {}),
       valueKind:
-        code === 'T_ZONES' || code === 'TM_ZONES'
+        code === 'T_ZONES' || code === 'TM_ZONES' || code === 'H_ZONES' || units === 'zones'
           ? 'categorical'
           : units === 'N/S Orientation' || code.endsWith('_ORT')
             ? 'orientation'
             : 'number',
+      ...(statistic !== undefined ? { statistic } : {}),
       extra,
     };
   });
@@ -236,16 +275,20 @@ function featureRows(
         }
         reasons.set(period.periodKey, value === undefined ? 'absent' : 'fill');
       } else if (
-        (parameter.valueKind !== 'orientation' &&
-          typeof value === 'number' &&
-          Number.isFinite(value)) ||
-        (parameter.valueKind === 'orientation' && typeof value === 'string')
-      )
+        parameter.valueKind !== 'orientation' &&
+        typeof value === 'number' &&
+        Number.isFinite(value)
+      ) {
         row[parameter.code] = value;
-      else
+      } else if (parameter.valueKind === 'orientation' && typeof value === 'string') {
+        row[parameter.code] = value;
+      } else if (parameter.valueKind === 'orientation' && (value === 1 || value === 0)) {
+        row[parameter.code] = value === 1 ? 'S' : 'N';
+      } else {
         throw shapeError(
           `Unexpected ${parameter.valueKind} value for ${parameter.code} at ${period.periodKey}`,
         );
+      }
     }
     return row;
   });
@@ -291,9 +334,10 @@ export function normalizePoint(
   payload: PointPayload,
   request: PowerRequest,
   access: AccessMetadata,
+  dictionary?: ParameterDictionary,
 ): PowerDataset {
   const meta = metadata(payload, request, access);
-  const params = parameters(payload);
+  const params = parameters(payload, request.temporalResolution, dictionary);
   const { rows, missing } = featureRows(payload, request, meta, params);
   assertDatasetBounds(rows);
   const first = rows[0];
@@ -322,9 +366,10 @@ export function normalizeRegion(
   payload: RegionPayload,
   request: RegionRequest,
   access: AccessMetadata,
+  dictionary?: ParameterDictionary,
 ): RegionalDataset {
   const meta = metadata(payload, request, access);
-  const params = parameters(payload);
+  const params = parameters(payload, request.temporalResolution, dictionary);
   const rows: ObservationRow[] = [];
   for (const [index, feature] of payload.features.entries()) {
     const next = featureRows(feature, request, meta, params, `cell_${index + 1}`).rows;

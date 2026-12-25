@@ -695,4 +695,87 @@ describe('complete analytical response budget', () => {
     }
     expect(Math.max(...sizes)).toBeGreaterThan(POWER_LIMITS.inlineCharacters);
   });
+
+  it('counts persistent data notices in presentPoint and presentRegion 40k summary-staging budgets', async () => {
+    const notice =
+      "No valid values for SFMC in this window: NASA returned only fill values. Try another code or window; for soil wetness, GWETTOP, GWETROOT and GWETPROF are served. Part of this window comes from GEOSIT, NASA's near-real-time meteorology. NASA overwrites these values when MERRA-2 arrives, so the newest values can change.";
+    const narrow = await widePoint(['SI_TRACKER_AVG', 'T2M', 'RH2M']);
+    const oneRowProbe = await fixture.service.presentPoint(
+      narrow,
+      undefined,
+      fixture.ctx,
+      'nasa_power_get_climatology',
+    );
+    expect(oneRowProbe.dataset).toBeNull();
+    /** Pad the last summary until the inline envelope fits without notice, but exceeds 40k with notice. */
+    const last = narrow.summaries.at(-1)!;
+    const inlineNoNotice = { ...narrow, rowCount: 13, dataset: null };
+    const room = POWER_LIMITS.inlineCharacters - measure(inlineNoNotice) - 5;
+    last.units = `${last.units}${'x'.repeat(room)}`;
+    expect(measure({ ...narrow, rowCount: 13, dataset: null })).toBeLessThanOrEqual(40_000);
+    expect(measure({ ...narrow, rowCount: 13, dataset: null, notice })).toBeGreaterThan(40_000);
+
+    const stagedPoint = await fixture.service.presentPoint(
+      narrow,
+      undefined,
+      fixture.ctx,
+      'nasa_power_get_climatology',
+      undefined,
+      notice,
+      notice,
+    );
+    expect(stagedPoint.dataset).not.toBeNull();
+    expect(measure({ ...stagedPoint, notice })).toBeLessThanOrEqual(40_000);
+
+    /** Regional response whose summaries cross 40k only with the notice stages summaryDataset. */
+    const base = dataset(20);
+    const regional = {
+      ...base,
+      cellCount: 1,
+      request: {
+        latitudeMin: 45,
+        latitudeMax: 47,
+        longitudeMin: -123,
+        longitudeMax: -121,
+        parameter: 'T2M',
+        temporalResolution: 'daily',
+        startDate: '2024-01-01',
+        endDate: '2024-01-20',
+      },
+      summaries: base.rows.map((row) => ({
+        parameter: 'T2M',
+        periodKey: row.periodKey,
+        periodKind: row.periodKind,
+        units: 'C',
+        validCellCount: 1,
+        missingCellCount: 0,
+        min: 0,
+        mean: 0,
+        max: 0,
+      })),
+      rows: base.rows.map((row) => ({ ...row, cellId: 'cell_1', latitude: 45 })),
+    };
+    const regNoNotice = { ...regional, rows: [], rowCount: 20, dataset: null };
+    regional.summaries.at(-1)!.units =
+      `C${'x'.repeat(POWER_LIMITS.inlineCharacters - measure(regNoNotice) - 5)}`;
+    expect(measure({ ...regional, rows: [], rowCount: 20, dataset: null })).toBeLessThanOrEqual(
+      40_000,
+    );
+    expect(measure({ ...regional, rows: [], rowCount: 20, dataset: null, notice })).toBeGreaterThan(
+      40_000,
+    );
+
+    const stagedRegion = await fixture.service.presentRegion(
+      regional,
+      undefined,
+      fixture.ctx,
+      'nasa_power_get_region',
+      undefined,
+      notice,
+      notice,
+    );
+    expect(stagedRegion.summaryDataset).toBeDefined();
+    expect(stagedRegion.summaryCount).toBe(20);
+    expect(measure({ ...stagedRegion, notice })).toBeLessThanOrEqual(40_000);
+  });
 });

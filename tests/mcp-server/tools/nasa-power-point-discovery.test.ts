@@ -92,6 +92,7 @@ describe('point tool consumption contracts', () => {
       'categorical',
     );
     expect(markdownText(text(missing))).toContain('TM_ZONES');
+    expect(markdownText(text(missing))).toContain('H_ZONES');
   });
   it.each(['SI_TILTED_AVG', 'SI_TILTED_MIN', 'SI_TILTED_MAX'])(
     'reports returned %s aliases and source messages on both surfaces',
@@ -219,7 +220,7 @@ describe('point tool consumption contracts', () => {
         }),
         expect.objectContaining({
           code: 'agroclimatology',
-          resolutions: ['daily', 'monthly', 'climatology'],
+          resolutions: ['daily', 'climatology'],
           parameters: [
             'T2M',
             'PRECTOTCORR',
@@ -230,10 +231,26 @@ describe('point tool consumption contracts', () => {
             'T2M_MIN',
           ],
         }),
+        expect.objectContaining({
+          code: 'agroclimatology',
+          resolutions: ['monthly'],
+          parameters: [
+            'T2M',
+            'PRECTOTCORR',
+            'GWETROOT',
+            'GWETPROF',
+            'ALLSKY_SFC_SW_DWN',
+            'T2M_MAX',
+            'T2M_MIN',
+            'T2M_MAX_AVG',
+            'T2M_MIN_AVG',
+          ],
+        }),
       ]),
     });
     expect(text(presets)).toContain('T2M_MIN');
-    expect(text(presets)).toContain('not reconstructed daily records');
+    expect(text(presets)).toContain('T2M_MAX_AVG');
+    expect(text(presets)).toContain('T2M_MIN_AVG');
     const agro = (
       presets.structuredContent as {
         entries: { code: string; resolutions?: string[]; description: string }[];
@@ -242,6 +259,7 @@ describe('point tool consumption contracts', () => {
       (entry) => entry.code === 'agroclimatology' && entry.resolutions?.[0] === 'daily',
     );
     expect(agro?.description).toMatch(/GDD\*.*daily/);
+    expect(agro?.description).toContain('T2M_MAX_AVG');
     expect(markdownText(text(presets))).toContain(agro?.description);
   });
   it.each([
@@ -324,7 +342,12 @@ describe('point tool consumption contracts', () => {
   )(
     'uses the exact agroclimatology expansion for $community/$temporalResolution',
     async ({ community, temporalResolution }) => {
-      const extremes = temporalResolution === 'hourly' ? {} : { T2M_MAX: {}, T2M_MIN: {} };
+      const extremes =
+        temporalResolution === 'hourly'
+          ? {}
+          : temporalResolution === 'monthly'
+            ? { T2M_MAX: {}, T2M_MIN: {}, T2M_MAX_AVG: {}, T2M_MIN_AVG: {} }
+            : { T2M_MAX: {}, T2M_MIN: {} };
       entries = { ...dictionary, ...extremes };
       body = payload(extremes);
       const window =
@@ -352,6 +375,7 @@ describe('point tool consumption contracts', () => {
         'GWETPROF',
         'ALLSKY_SFC_SW_DWN',
         ...(temporalResolution === 'hourly' ? [] : ['T2M_MAX', 'T2M_MIN']),
+        ...(temporalResolution === 'monthly' ? ['T2M_MAX_AVG', 'T2M_MIN_AVG'] : []),
       ]);
       if (temporalResolution !== 'hourly') {
         expect(text(result)).toContain('T2M_MAX');
@@ -1227,10 +1251,11 @@ describe('point tool consumption contracts', () => {
     expect(expected).toHaveLength(2 * Object.keys(captured.properties.parameter).length);
     const split = sizedRefusal(await settle(runRaw(getTimeseriesTool, args)), 13);
     expect(split.inlineRows).toBe(13);
-    /** The two groups the server listed for this selection against live POWER. */
+    /** The groups the server listed for this selection (carrying T2M_MAX/T2M_MIN statistic metadata). */
     expect(split.calls).toEqual([
       { selection: { mode: 'parameters', parameters: ['ALLSKY_SFC_SW_DWN_HR'] } },
-      { selection: { mode: 'parameters', parameters: codes.slice(1) } },
+      { selection: { mode: 'parameters', parameters: codes.slice(1, -1) } },
+      { selection: { mode: 'parameters', parameters: ['T2MDEW'] } },
     ]);
     const columns: string[] = [];
     const summaries: unknown[] = [];
@@ -1281,7 +1306,7 @@ describe('point tool consumption contracts', () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
       topic,
-      verifiedOn: '2026-12-23',
+      verifiedOn: '2026-12-25',
       entries: expect.any(Array),
     });
     const data = result.structuredContent as {
@@ -1352,5 +1377,905 @@ describe('point tool consumption contracts', () => {
     expect(text(bad)).toContain('YYYY-M-D');
     expect(text(bad)).toContain('YYYYMMDD');
     expect(text(bad)).not.toContain('\\d{4}');
+  });
+
+  it('surfaces statistic metadata on both surfaces for monthly and climatology extremes', async () => {
+    entries = { ...dictionary, T2M_MAX: {}, T2M_MAX_AVG: {} };
+    body = payload({
+      T2M: { JAN: 1, ANN: 10 },
+      T2M_MAX: { JAN: 12, ANN: 42 },
+      T2M_MAX_AVG: { JAN: 7, ANN: 35 },
+    });
+    const clim = await settle(
+      runToolContract(getClimatologyTool, {
+        latitude: 42.02,
+        longitude: -93.62,
+        selection: { mode: 'parameters', parameters: ['T2M', 'T2M_MAX', 'T2M_MAX_AVG'] },
+      }),
+    );
+    expect(clim.isError).not.toBe(true);
+    const climParams = (
+      clim.structuredContent as { parameters: { code: string; statistic?: string }[] }
+    ).parameters;
+    expect(climParams.find((p) => p.code === 'T2M')?.statistic).toBeUndefined();
+    expect(climParams.find((p) => p.code === 'T2M_MAX')?.statistic).toContain(
+      'every year of the period',
+    );
+    expect(climParams.find((p) => p.code === 'T2M_MAX_AVG')?.statistic).toContain(
+      'average monthly T2M_MAX_AVG',
+    );
+    expect(text(clim)).toContain('every year of the period');
+    expect(text(clim)).toContain('average monthly T2M_MAX_AVG');
+  });
+
+  it('refuses custom-year climatology zone/return-period codes on both surfaces and succeeds for default period', async () => {
+    entries = { ...dictionary, T_ZONES: {}, CD_DB_EXTREME_MAX_05: {} };
+    body = payload({
+      T_ZONES: { JAN: -999, ANN: 5 },
+      CD_DB_EXTREME_MAX_05: { JAN: -999, ANN: 38 },
+    });
+    const refused = await settle(
+      runRaw(getClimatologyTool, {
+        latitude: 42.02,
+        longitude: -93.62,
+        startYear: 1991,
+        endYear: 2020,
+        selection: { mode: 'parameters', parameters: ['T2M', 'CD_DB_EXTREME_MAX_05'] },
+      }),
+    );
+    failure(refused, 'unsupported_parameter');
+    expect(refused.structuredContent).toMatchObject({
+      error: {
+        data: {
+          parameters: ['CD_DB_EXTREME_MAX_05'],
+          recovery: { hint: expect.stringContaining('nasa_power_get_design_conditions') },
+        },
+      },
+    });
+    expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/api/temporal/climatology/configuration',
+    ]);
+
+    const ok = await settle(
+      runRaw(getClimatologyTool, {
+        latitude: 42.02,
+        longitude: -93.62,
+        startYear: 2001,
+        endYear: 2025,
+        selection: { mode: 'parameters', parameters: ['T_ZONES', 'CD_DB_EXTREME_MAX_05'] },
+      }),
+    );
+    expect(ok.isError).not.toBe(true);
+    expect(ok.structuredContent).toMatchObject({ omittedParameters: [] });
+  });
+
+  it('rewrites daily and hourly PRECTOT with notice on both surfaces and excludes PRECTOT in search_parameters', async () => {
+    entries = {
+      ...dictionary,
+      PRECTOT: { name: 'Precipitation' },
+      PRECTOTCORR: { name: 'Precipitation Corrected' },
+      IMERG_PRECTOT: { name: 'Total Precipitation' },
+    };
+    body = payload({ PRECTOTCORR: { '20240101': 1.2, '20240102': 0.4 } });
+    const dailyResult = await settle(
+      runToolContract(getTimeseriesTool, {
+        ...input,
+        selection: { mode: 'parameters', parameters: ['PRECTOT', 'PRECTOTCORR'] },
+      }),
+    );
+    expect(dailyResult.isError).not.toBe(true);
+    expect(dailyResult.structuredContent).toMatchObject({
+      omittedParameters: [],
+      notice: expect.stringContaining('PRECTOTCORR'),
+    });
+    expect(text(dailyResult)).toContain('PRECTOT');
+    expect(text(dailyResult)).toContain('PRECTOTCORR');
+
+    const searchDaily = await settle(
+      runToolContract(searchParametersTool, { temporalResolution: 'daily', filter: 'PRECTOT' }),
+    );
+    expect(searchDaily.isError).not.toBe(true);
+    expect(searchDaily.structuredContent).toMatchObject({
+      total: 2,
+      entries: [{ code: 'IMERG_PRECTOT' }, { code: 'PRECTOTCORR' }],
+      notice: expect.stringContaining('PRECTOTCORR'),
+    });
+    expect(text(searchDaily)).toContain('Excluded PRECTOT');
+
+    const searchImerg = await settle(
+      runToolContract(searchParametersTool, {
+        temporalResolution: 'daily',
+        filter: 'IMERG_PRECTOT',
+      }),
+    );
+    expect(searchImerg.isError).not.toBe(true);
+    expect(searchImerg.structuredContent).toMatchObject({
+      total: 1,
+      entries: [{ code: 'IMERG_PRECTOT' }],
+      notice: expect.stringContaining('UTC'),
+    });
+    expect((searchImerg.structuredContent as { notice: string }).notice).not.toContain(
+      'Excluded PRECTOT',
+    );
+  });
+
+  it('accounts for PRECTOT alias notice in canvas_required split sizing', async () => {
+    const fake = fakePower(['PRECTOTCORR']);
+    source.dispose();
+    source = initPowerService({
+      fetch: fake.fetch,
+      config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+    });
+    const args = {
+      temporalResolution: 'daily' as const,
+      latitude: 47.6,
+      longitude: -122.3,
+      startDate: '2024-01-01',
+      endDate: '2024-12-31',
+      selection: { mode: 'parameters' as const, parameters: ['PRECTOT'] },
+    };
+    const refused = await settle(runRaw(getTimeseriesTool, args));
+    const split = sizedRefusal(refused, 366);
+    expect(text(refused)).toContain('PRECTOTCORR');
+    for (const call of split.calls) {
+      const part = await settle(runRaw(getTimeseriesTool, { ...args, ...call }));
+      expect(part.isError).not.toBe(true);
+      expect(part.structuredContent).toMatchObject({
+        dataset: null,
+        notice: expect.stringContaining('PRECTOTCORR'),
+      });
+    }
+  });
+
+  describe('power notices (#49 UTC-only, #52 all-null, #53 interim sources)', () => {
+    it('characterization: mixed LST call keeps T2M intact and finalized MERRA2/SYN1DEG emits no notice', async () => {
+      entries = { ...dictionary, IMERG_PRECTOT: {}, GWM_HEIGHT: {} };
+      body = {
+        ...payload({ T2M: { '20240101': 12.5, '20240102': 14.0 } }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['MERRA2', 'SYN1DEG'] },
+      } as typeof body;
+      const finalized = await settle(runToolContract(getTimeseriesTool, input));
+      expect(finalized.isError).not.toBe(true);
+      expect(finalized.structuredContent).not.toHaveProperty('notice');
+
+      body = {
+        ...payload({
+          T2M: { '20240101': 12.5, '20240102': 14.0 },
+          IMERG_PRECTOT: { '20240101': 2.1, '20240102': 0.0 },
+        }),
+        header: { fill_value: -999, time_standard: 'UTC', sources: ['MERRA2', 'IMERG'] },
+      } as typeof body;
+      const validUtc = await settle(
+        runToolContract(getTimeseriesTool, {
+          ...input,
+          timeStandard: 'UTC',
+          selection: { mode: 'parameters', parameters: ['T2M', 'IMERG_PRECTOT'] },
+        }),
+      );
+      expect(validUtc.isError).not.toBe(true);
+      expect(validUtc.structuredContent).toMatchObject({
+        rows: [
+          { T2M: 12.5, IMERG_PRECTOT: 2.1 },
+          { T2M: 14.0, IMERG_PRECTOT: 0.0 },
+        ],
+      });
+      expect(validUtc.structuredContent).not.toHaveProperty('notice');
+
+      body = {
+        ...payload({ GWM_HEIGHT: { '20240101': -999, '20240102': 51.4 } }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['GWM'] },
+      } as typeof body;
+      const gwm = await settle(
+        runToolContract(getTimeseriesTool, {
+          ...input,
+          selection: { mode: 'parameters', parameters: ['GWM_HEIGHT'] },
+        }),
+      );
+      expect(gwm.isError).not.toBe(true);
+      expect(gwm.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('emits UTC-only notice under LST on both surfaces for IMERG and TEMPO, keeps T2M intact, and falls back to generic notice under UTC (#49)', async () => {
+      entries = {
+        ...dictionary,
+        IMERG_PRECTOT: {},
+        NO2_TROP_VCD: {},
+        GWM_HEIGHT: {},
+      };
+      body = {
+        ...payload({
+          T2M: { '201501': 10, '201513': 10 },
+          IMERG_PRECTOT: { '201501': -999, '201513': -999 },
+        }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['MERRA2'] },
+      } as typeof body;
+      const monthlyLst = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'monthly',
+          latitude: 42.02,
+          longitude: -93.62,
+          community: 'AG',
+          startYear: 2015,
+          endYear: 2015,
+          selection: { mode: 'parameters', parameters: ['T2M', 'IMERG_PRECTOT'] },
+        }),
+      );
+      expect(monthlyLst.isError).not.toBe(true);
+      expect(monthlyLst.structuredContent).toMatchObject({
+        rows: [
+          { T2M: 10, IMERG_PRECTOT: null },
+          { T2M: 10, IMERG_PRECTOT: null },
+        ],
+        notice: expect.stringMatching(/IMERG_PRECTOT.*UTC.*timeStandard/s),
+      });
+      const lstNotice = (monthlyLst.structuredContent as { notice: string }).notice;
+      expect(lstNotice).not.toContain('GWETTOP');
+      expect(lstNotice).not.toContain('Try another code or window');
+      expect(text(monthlyLst)).toContain(lstNotice);
+
+      /** TEMPO hourly all-null under LST -> UTC-only notice; under UTC -> generic #52 notice. */
+      body = {
+        ...payload({ NO2_TROP_VCD: { '2024060100': -999, '2024060101': -999 } }),
+        header: { fill_value: -999, time_standard: 'LST', sources: [] },
+      } as typeof body;
+      const hourlyLst = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'hourly',
+          latitude: 42.02,
+          longitude: -93.62,
+          startDate: '2024-06-01',
+          endDate: '2024-06-01',
+          selection: { mode: 'parameters', parameters: ['NO2_TROP_VCD'] },
+        }),
+      );
+      expect(hourlyLst.structuredContent).toMatchObject({
+        notice: expect.stringMatching(/NO2_TROP_VCD.*TEMPO.*UTC/s),
+      });
+      expect(text(hourlyLst)).toContain((hourlyLst.structuredContent as { notice: string }).notice);
+
+      body = {
+        ...payload({ NO2_TROP_VCD: { '2024060100': -999, '2024060101': -999 } }),
+        header: { fill_value: -999, time_standard: 'UTC', sources: [] },
+      } as typeof body;
+      const hourlyUtc = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'hourly',
+          latitude: 42.02,
+          longitude: -93.62,
+          timeStandard: 'UTC',
+          startDate: '2024-06-01',
+          endDate: '2024-06-01',
+          selection: { mode: 'parameters', parameters: ['NO2_TROP_VCD'] },
+        }),
+      );
+      const utcNotice = (hourlyUtc.structuredContent as { notice: string }).notice;
+      expect(utcNotice).toContain('No valid values for NO2_TROP_VCD in this window');
+      expect(utcNotice).not.toContain('timeStandard');
+      expect(text(hourlyUtc)).toContain(utcNotice);
+
+      /** GWM_HEIGHT all-null under LST must never trigger the UTC-only notice. */
+      body = {
+        ...payload({ GWM_HEIGHT: { '20240101': -999, '20240102': -999 } }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['GWM'] },
+      } as typeof body;
+      const gwmAllNull = await settle(
+        runToolContract(getTimeseriesTool, {
+          ...input,
+          selection: { mode: 'parameters', parameters: ['GWM_HEIGHT'] },
+        }),
+      );
+      const gwmNotice = (gwmAllNull.structuredContent as { notice: string }).notice;
+      expect(gwmNotice).toContain('No valid values for GWM_HEIGHT in this window');
+      expect(gwmNotice).not.toContain('timeStandard');
+
+      /** Climatology IMERG_PRECTOT all-null under LST -> UTC-only notice. */
+      body = {
+        ...payload({ IMERG_PRECTOT: { JAN: -999, ANN: -999 } }),
+        header: { fill_value: -999, time_standard: 'LST', sources: [] },
+      } as typeof body;
+      const climLst = await settle(
+        runToolContract(getClimatologyTool, {
+          latitude: 42.02,
+          longitude: -93.62,
+          selection: { mode: 'parameters', parameters: ['IMERG_PRECTOT'] },
+        }),
+      );
+      expect(climLst.structuredContent).toMatchObject({
+        notice: expect.stringMatching(/IMERG_PRECTOT.*UTC/s),
+      });
+      expect(text(climLst)).toContain((climLst.structuredContent as { notice: string }).notice);
+    });
+
+    it('emits UTC-only search notice only when returned page entries include listed codes (#49)', async () => {
+      entries = {
+        IMERG_PRECTOT: { name: 'Total Precipitation' },
+        IMERG_PRECTOT_COUNT: { name: 'Count of Precipitation Retrievals' },
+        T2M: { name: 'Temperature at 2 Meters' },
+      };
+      const imergPage = await settle(
+        runToolContract(searchParametersTool, { temporalResolution: 'daily', filter: 'IMERG' }),
+      );
+      expect(imergPage.isError).not.toBe(true);
+      expect(imergPage.structuredContent).toMatchObject({
+        entries: [{ code: 'IMERG_PRECTOT' }, { code: 'IMERG_PRECTOT_COUNT' }],
+        notice: expect.stringMatching(/IMERG_PRECTOT.*IMERG_PRECTOT_COUNT.*UTC/s),
+      });
+      expect(text(imergPage)).toContain((imergPage.structuredContent as { notice: string }).notice);
+
+      const t2mPage = await settle(
+        runToolContract(searchParametersTool, { temporalResolution: 'daily', filter: 'T2M' }),
+      );
+      expect(t2mPage.isError).not.toBe(true);
+      expect(t2mPage.structuredContent).not.toHaveProperty('notice');
+
+      /** Pagination past UTC-only entries omits the UTC-only notice. */
+      const pagedPast = await settle(
+        runToolContract(searchParametersTool, {
+          temporalResolution: 'daily',
+          offset: 2,
+          limit: 1,
+        }),
+      );
+      expect(pagedPast.structuredContent).toMatchObject({ entries: [{ code: 'T2M' }] });
+      expect(pagedPast.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('emits all-null notice with soil-wetness hint for SFMC and without hint for ALLSKY_NKT, keeping partial hour groups quiet (#52)', async () => {
+      entries = {
+        ...dictionary,
+        SFMC: {},
+        GWETROOT: {},
+        ALLSKY_NKT: {},
+        ALLSKY_SRF_ALB_HR: {},
+      };
+      body = {
+        ...payload({
+          SFMC: { '20220701': -999, '20220702': -999 },
+          GWETROOT: { '20220701': 0.42, '20220702': 0.42 },
+        }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['MERRA2'] },
+      } as typeof body;
+      const soil = await settle(
+        runToolContract(getTimeseriesTool, {
+          ...input,
+          startDate: '2022-07-01',
+          endDate: '2022-07-02',
+          selection: { mode: 'parameters', parameters: ['SFMC', 'GWETROOT'] },
+        }),
+      );
+      expect(soil.isError).not.toBe(true);
+      const soilNotice = (soil.structuredContent as { notice: string }).notice;
+      expect(soilNotice).toBe(
+        'No valid values for SFMC in this window: NASA returned only fill values. Try another code or window; for soil wetness, GWETTOP, GWETROOT and GWETPROF are served.',
+      );
+      expect(text(soil)).toContain(soilNotice);
+
+      /** Partial-null hour group (nighttime null, midday valid) stays quiet; ALLSKY_NKT flags without soil-wetness hint. */
+      body = {
+        ...payload({
+          ALLSKY_NKT: { '202201': -999, '202213': -999 },
+          ALLSKY_SRF_ALB_00: { '202201': -999, '202213': -999 },
+          ALLSKY_SRF_ALB_12: { '202201': 0.41, '202213': -999 },
+        }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['SYN1DEG', 'POWER'] },
+      } as typeof body;
+      const hourGroup = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'monthly',
+          latitude: 42.02,
+          longitude: -93.62,
+          startYear: 2022,
+          endYear: 2022,
+          selection: { mode: 'parameters', parameters: ['ALLSKY_NKT', 'ALLSKY_SRF_ALB_HR'] },
+        }),
+      );
+      expect(hourGroup.isError).not.toBe(true);
+      const nktNotice = (hourGroup.structuredContent as { notice: string }).notice;
+      expect(nktNotice).toBe(
+        'No valid values for ALLSKY_NKT in this window: NASA returned only fill values. Try another code or window.',
+      );
+      expect(nktNotice).not.toContain('ALLSKY_SRF_ALB');
+      expect(nktNotice).not.toContain('GWETTOP');
+      expect(text(hourGroup)).toContain(nktNotice);
+    });
+
+    it('emits interim-source notice for GEOSIT, FLASHFLUX, and both on both surfaces (#53)', async () => {
+      entries = { ...dictionary, ALLSKY_SFC_SW_DWN: {} };
+      body = {
+        ...payload({
+          T2M: { '20240101': 3.5, '20240102': 5.6 },
+          ALLSKY_SFC_SW_DWN: { '20240101': 2.3, '20240102': 2.1 },
+        }),
+        header: { fill_value: -999, time_standard: 'LST', sources: ['GEOSIT', 'FLASHFLUX'] },
+      } as typeof body;
+      const both = await settle(
+        runToolContract(getTimeseriesTool, {
+          ...input,
+          selection: { mode: 'parameters', parameters: ['T2M', 'ALLSKY_SFC_SW_DWN'] },
+        }),
+      );
+      expect(both.isError).not.toBe(true);
+      const bothNotice = (both.structuredContent as { notice: string }).notice;
+      expect(bothNotice).toContain('Part of this window');
+      expect(bothNotice).toContain('GEOSIT');
+      expect(bothNotice).toContain('MERRA-2');
+      expect(bothNotice).toContain('FLASHFLUX');
+      expect(bothNotice).toContain('CERES SYN1deg');
+      expect(text(both)).toContain(bothNotice);
+    });
+
+    it('documents UTC-only IMERG/TEMPO on timeStandard and coverage, and GEOSIT/FLASHFLUX on coverage (#49, #53)', async () => {
+      const tsDesc = PowerRequestSchema.options[1].shape.timeStandard.description ?? '';
+      expect(tsDesc).toMatch(/IMERG.*TEMPO.*UTC/s);
+
+      const coverage = await runToolContract(listReferenceTool, { topic: 'coverage' });
+      const coverageGuidance = (coverage.structuredContent as { guidance: string[] }).guidance.join(
+        ' ',
+      );
+      expect(coverageGuidance).toMatch(/IMERG.*TEMPO.*UTC/s);
+      expect(coverageGuidance).toContain('GEOSIT');
+      expect(coverageGuidance).toContain('MERRA-2');
+      expect(coverageGuidance).toContain('FLASHFLUX');
+      expect(coverageGuidance).toContain('CERES SYN1deg');
+      expect(coverageGuidance).not.toMatch(/\b(?:19|20)\d{2}\b/);
+      expect(text(coverage)).toContain('GEOSIT');
+      expect(text(coverage)).toContain('FLASHFLUX');
+      expect(text(coverage)).toContain('TEMPO');
+    });
+
+    it('accounts for persistent all-null and interim notices in canvas_required split sizing and recovery', async () => {
+      const start = Date.UTC(2024, 0, 1);
+      entries = { ...dictionary, SFMC: {} };
+      source.dispose();
+      source = initPowerService({
+        fetch: async (url) => {
+          const parsed = new URL(String(url));
+          if (parsed.pathname.endsWith('/parameters')) return Response.json(entries);
+          if (parsed.pathname.endsWith('/configuration'))
+            return Response.json({ settings: { start: '1981-01-01', end: '2025-12-31' } });
+          const startParam = parsed.searchParams.get('start') ?? '20240101';
+          const endParam = parsed.searchParams.get('end') ?? '20241231';
+          const series: Record<string, number> = {};
+          for (let i = 0; i < 366; i++) {
+            const key = new Date(start + i * 86_400_000)
+              .toISOString()
+              .slice(0, 10)
+              .replaceAll('-', '');
+            if (key >= startParam && key <= endParam) series[key] = -999;
+          }
+          return Response.json({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [-93.62, 42.02, 310] },
+            properties: { parameter: { SFMC: series } },
+            header: {
+              fill_value: -999,
+              time_standard: 'LST',
+              sources: ['GEOSIT'],
+              start: startParam,
+              end: endParam,
+            },
+            parameters: { SFMC: { units: 'm3 m-3', longname: 'Surface Soil Moisture' } },
+            messages: [],
+          });
+        },
+        config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+      });
+      const args = {
+        temporalResolution: 'daily' as const,
+        latitude: 42.02,
+        longitude: -93.62,
+        startDate: '2024-01-01',
+        endDate: '2024-12-31',
+        selection: { mode: 'parameters' as const, parameters: ['SFMC'] },
+      };
+      const refused = await settle(runRaw(getTimeseriesTool, args));
+      const split = sizedRefusal(refused, 366);
+      expect(text(refused)).toContain('GWETTOP, GWETROOT and GWETPROF');
+      expect(text(refused)).toContain('GEOSIT');
+      for (const call of split.calls) {
+        const part = await settle(runRaw(getTimeseriesTool, { ...args, ...call }));
+        expect(part.isError).not.toBe(true);
+        expect(part.structuredContent).toMatchObject({
+          dataset: null,
+          notice: expect.stringMatching(/SFMC.*GWETTOP.*GEOSIT/s),
+        });
+        expect(JSON.stringify(part.structuredContent).length).toBeLessThanOrEqual(40_000);
+        expect(text(part).length).toBeLessThanOrEqual(40_000);
+      }
+    });
+  });
+
+  describe('input handling characterization (#54, #56)', () => {
+    it('characterizes null_as_absent, string_as_number, and stringified_object repairs on point and discovery tools', async () => {
+      const ts = await settle(
+        runRaw(getTimeseriesTool, {
+          latitude: '47',
+          longitude: '-122',
+          startDate: '2024-1-1',
+          endDate: '20240102',
+          community: null,
+          units: null,
+          timeStandard: null,
+          canvas_id: null,
+          siteElevation: '12.5',
+          windElevation: ' 50 ',
+          windSurface: 'airport_ice',
+          selection: '{"mode":"parameters","parameters":[" t2m "]}',
+        }),
+      );
+      expect(ts.isError).not.toBe(true);
+      expect(ts.structuredContent).toMatchObject({
+        dataset: null,
+        request: {
+          community: 'RE',
+          units: 'metric',
+          timeStandard: 'LST',
+          temporalResolution: 'daily',
+          startDate: '2024-01-01',
+          endDate: '2024-01-02',
+          siteElevation: 12.5,
+          windElevation: 50,
+          windSurface: 'airportice',
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        },
+      });
+
+      body = payload({ T2M: { JAN: 1, ANN: 2 } });
+      const clim = await settle(
+        runRaw(getClimatologyTool, {
+          latitude: 47,
+          longitude: -122,
+          startYear: '2001',
+          endYear: '2020',
+          community: null,
+          siteElevation: null,
+          windElevation: null,
+          windSurface: null,
+          canvas_id: null,
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        }),
+      );
+      expect(clim.isError).not.toBe(true);
+      expect(clim.structuredContent).toMatchObject({
+        dataset: null,
+        request: {
+          temporalResolution: 'climatology',
+          community: 'RE',
+          startYear: 2001,
+          endYear: 2020,
+        },
+      });
+
+      const search = await settle(
+        runRaw(searchParametersTool, {
+          community: null,
+          temporalResolution: null,
+          filter: '  ',
+          offset: '1',
+          limit: '1',
+        }),
+      );
+      expect(search.isError).not.toBe(true);
+      const sortedCodes = Object.keys(dictionary).sort((a, b) => a.localeCompare(b));
+      expect(search.structuredContent).toMatchObject({
+        community: 'RE',
+        temporalResolution: 'daily',
+        filter: '  ',
+        offset: 1,
+        limit: 1,
+        total: sortedCodes.length,
+        entries: [{ code: sortedCodes[1] }],
+      });
+
+      const ref = await runRaw(listReferenceTool, { topic: null });
+      expect(ref.isError).not.toBe(true);
+      expect(ref.structuredContent).toMatchObject({ topic: 'presets' });
+    });
+
+    it('matches hyphenated, slashed, punctuated, accented, and curly-apostrophe queries while preserving underscores and decimals (#54)', async () => {
+      entries = {
+        ALLSKY_SFC_SW_DWN: {
+          name: 'All Sky Surface Shortwave Downward Irradiance',
+          definition: "Irradiance incident on the earth's surface (0.5 deg grid).",
+        },
+        T2MDEW: {
+          name: 'Dew/Frost Point at 2 Meters',
+          definition: 'The dew/frost point temperature at 2 meters above the earth\u2019s surface.',
+        },
+        FROST_DAYS: {
+          name: 'Frost Days',
+          definition: 'Days below freezing; distinct from dew point.',
+        },
+        GDD4_4: {
+          name: 'Growing Degree Days Above 4.4 C',
+          definition: 'Accumulated degree days above 4.4 degrees C.',
+        },
+        HDD18_3: {
+          name: 'Heating Degree Days Below 18.3 C',
+          definition: 'Heating degree days.',
+        },
+        T2M_MAX: {
+          name: 'Temperature at 2 Meters Maximum',
+          definition: 'Maximum temperature; café climate benchmark.',
+        },
+        T2M: {
+          name: 'Temperature at 2 Meters',
+          definition: "Air temperature at the earth's surface (0.5 m step).",
+        },
+        AIRMASS_HR: {
+          name: null,
+          definition: null,
+        },
+      };
+
+      const check = async (filter: string, expectedCodes: string[]) => {
+        const res = await settle(
+          runToolContract(searchParametersTool, { temporalResolution: 'daily', filter }),
+        );
+        expect(res.isError, filter).not.toBe(true);
+        expect(res.structuredContent, filter).toMatchObject({
+          filter,
+          total: expectedCodes.length,
+          entries: expectedCodes.map((code) => ({ code })),
+        });
+        expect(text(res), filter).toContain(filter);
+        return res;
+      };
+
+      await check('all-sky', ['ALLSKY_SFC_SW_DWN']);
+      await check('dew-point', ['FROST_DAYS', 'T2MDEW']);
+      await check('degree-days', ['GDD4_4', 'HDD18_3']);
+      await check('frost/dew', ['FROST_DAYS', 'T2MDEW']);
+      await check('T2M,', ['T2M', 'T2M_MAX', 'T2MDEW']);
+      await check('earth\u2019s surface', ['ALLSKY_SFC_SW_DWN', 'T2M', 'T2MDEW']);
+      await check("earth's surface", ['ALLSKY_SFC_SW_DWN', 'T2M', 'T2MDEW']);
+      await check('T2M_MAX', ['T2M_MAX']);
+      await check('4.4', ['GDD4_4']);
+      await check('0.5', ['ALLSKY_SFC_SW_DWN', 'T2M']);
+      await check('cafe', ['T2M_MAX']);
+      await check('Cafe\u0301', ['T2M_MAX']);
+      await check('CAFÉ', ['T2M_MAX']);
+
+      /** Entries with null name/definition never throw or match literal "null". */
+      const nullMatch = await check('null', []);
+      expect(nullMatch.structuredContent).toMatchObject({
+        notice: expect.stringContaining('No parameters matched'),
+      });
+      expect(text(nullMatch)).toContain('No parameters matched');
+
+      /** Non-blank filters that normalize to zero tokens return 0 matches + notice, never the full list. */
+      for (const punct of ['--', '.', '...', "'''", '///']) {
+        const empty = await check(punct, []);
+        expect(empty.structuredContent, punct).toMatchObject({
+          filter: punct,
+          total: 0,
+          entries: [],
+          notice: expect.stringContaining('No parameters matched'),
+        });
+        expect(text(empty), punct).toContain('No parameters matched');
+      }
+
+      /** Blank and whitespace-only filters still browse all served codes. */
+      const blank = await settle(
+        runToolContract(searchParametersTool, { temporalResolution: 'daily', filter: '' }),
+      );
+      expect(blank.structuredContent).toMatchObject({
+        filter: '',
+        total: Object.keys(entries).length,
+      });
+      const spaces = await settle(
+        runToolContract(searchParametersTool, { temporalResolution: 'daily', filter: '   ' }),
+      );
+      expect(spaces.structuredContent).toMatchObject({
+        filter: '   ',
+        total: Object.keys(entries).length,
+      });
+
+      /** Descriptions reflect punctuation- and accent-normalized matching. */
+      expect(searchParametersTool.description).toMatch(/punctuation/i);
+      expect(searchParametersTool.description).toMatch(/accent/i);
+      expect(searchParametersTool.input.shape.filter.description).toMatch(/punctuation/i);
+      expect(searchParametersTool.input.shape.filter.description).toMatch(/accent/i);
+    });
+
+    it('accepts blank optional fields as omitted across timeseries, climatology, search_parameters, and list_reference (#56)', async () => {
+      /** Timeseries with all optional fields blank + flexible dates + CodeSchema trim/upper. */
+      const tsBlank = await settle(
+        runRaw(getTimeseriesTool, {
+          latitude: 42.02,
+          longitude: -93.62,
+          temporalResolution: '',
+          startDate: '2024-1-1',
+          endDate: '20240102',
+          community: '',
+          units: '',
+          timeStandard: '',
+          canvas_id: '',
+          siteElevation: '',
+          windElevation: '',
+          windSurface: '',
+          selection: { mode: 'parameters', parameters: [' t2m '] },
+        }),
+      );
+      expect(tsBlank.isError).not.toBe(true);
+      expect(tsBlank.structuredContent).toMatchObject({
+        dataset: null,
+        request: {
+          temporalResolution: 'daily',
+          community: 'RE',
+          units: 'metric',
+          timeStandard: 'LST',
+          startDate: '2024-01-01',
+          endDate: '2024-01-02',
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        },
+      });
+      /** Empty siteElevation/windElevation/windSurface must NOT become 0 or add PSC/WSC. */
+      expect(
+        (tsBlank.structuredContent as { request: Record<string, unknown> }).request,
+      ).not.toHaveProperty('siteElevation');
+      expect(
+        (tsBlank.structuredContent as { request: Record<string, unknown> }).request,
+      ).not.toHaveProperty('windElevation');
+      expect(new URL(String(fetcher.mock.calls.at(-1)?.[0])).searchParams.get('parameters')).toBe(
+        'T2M',
+      );
+      expect(text(tsBlank)).toContain('2024-01-01');
+      expect(text(tsBlank)).not.toContain('undefined');
+
+      /** Combined new + existing: blank canvas_id + blank temporalResolution + string numbers + airport_ice alias. */
+      const tsCombined = await settle(
+        runRaw(getTimeseriesTool, {
+          latitude: 42.02,
+          longitude: -93.62,
+          temporalResolution: '',
+          startDate: '2024-1-1',
+          endDate: '20240102',
+          canvas_id: '',
+          siteElevation: '-10',
+          windElevation: ' 50 ',
+          windSurface: 'airport_ice',
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        }),
+      );
+      expect(tsCombined.isError).not.toBe(true);
+      expect(tsCombined.structuredContent).toMatchObject({
+        dataset: null,
+        request: {
+          temporalResolution: 'daily',
+          siteElevation: -10,
+          windElevation: 50,
+          windSurface: 'airportice',
+        },
+      });
+
+      /** Climatology with every optional field blank succeeds inline with defaults. */
+      body = payload({ T2M: { JAN: 1, ANN: 2 } });
+      const climBlank = await settle(
+        runRaw(getClimatologyTool, {
+          latitude: 42.02,
+          longitude: -93.62,
+          community: '',
+          units: '',
+          timeStandard: '',
+          canvas_id: '',
+          windSurface: '',
+          windElevation: '',
+          siteElevation: '',
+          startYear: '',
+          endYear: '',
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        }),
+      );
+      expect(climBlank.isError).not.toBe(true);
+      expect(climBlank.structuredContent).toMatchObject({
+        dataset: null,
+        request: {
+          temporalResolution: 'climatology',
+          community: 'RE',
+          units: 'metric',
+          timeStandard: 'LST',
+        },
+      });
+      expect(
+        (climBlank.structuredContent as { request: Record<string, unknown> }).request,
+      ).not.toHaveProperty('startYear');
+      expect(
+        (climBlank.structuredContent as { request: Record<string, unknown> }).request,
+      ).not.toHaveProperty('endYear');
+      expect(text(climBlank)).toContain('climatology');
+
+      /** search_parameters accepts blank community, temporalResolution, offset, limit. */
+      const searchBlank = await settle(
+        runRaw(searchParametersTool, {
+          community: '',
+          temporalResolution: '',
+          filter: '',
+          offset: '',
+          limit: '',
+        }),
+      );
+      expect(searchBlank.isError).not.toBe(true);
+      expect(searchBlank.structuredContent).toMatchObject({
+        community: 'RE',
+        temporalResolution: 'daily',
+        offset: 0,
+        limit: 20,
+      });
+
+      /** search_parameters preserves string_as_number for offset and limit. */
+      const searchNums = await settle(
+        runRaw(searchParametersTool, {
+          offset: '0',
+          limit: ' 5 ',
+        }),
+      );
+      expect(searchNums.isError).not.toBe(true);
+      expect(searchNums.structuredContent).toMatchObject({ offset: 0, limit: 5 });
+
+      /** list_reference accepts blank topic and defaults to presets. */
+      const refBlank = await runRaw(listReferenceTool, { topic: '' });
+      expect(refBlank.isError).not.toBe(true);
+      expect(refBlank.structuredContent).toMatchObject({ topic: 'presets' });
+      expect(text(refBlank)).toContain('presets');
+    });
+
+    it('rejects whitespace-only optional fields, invalid numeric strings, mismatched blank resolution windows, and blank required fields (#56)', async () => {
+      const invalidCases: Array<[Parameters<typeof runRaw>[0], unknown]> = [
+        /** Whitespace-only on every wrapped field. */
+        [getTimeseriesTool, { ...input, community: '   ' }],
+        [getTimeseriesTool, { ...input, units: '   ' }],
+        [getTimeseriesTool, { ...input, timeStandard: '   ' }],
+        [getTimeseriesTool, { ...input, canvas_id: '   ' }],
+        [getTimeseriesTool, { ...input, siteElevation: '   ' }],
+        [getTimeseriesTool, { ...input, windElevation: '   ', windSurface: 'airportice' }],
+        [getTimeseriesTool, { ...input, windElevation: 50, windSurface: '   ' }],
+        [getTimeseriesTool, { ...input, temporalResolution: ' ' }],
+        /** Mismatched window with blank temporalResolution (selects daily, not monthly). */
+        [
+          getTimeseriesTool,
+          { latitude: 42, longitude: -93, temporalResolution: '', startYear: 2024, endYear: 2024 },
+        ],
+        /** Invalid numeric string formats on wrapped numeric fields. */
+        ...['   ', '01', '1e3', '-0', '1.50', 'NaN', 'Infinity', 'abc', true, false].map(
+          (bad): [typeof getTimeseriesTool, unknown] => [
+            getTimeseriesTool,
+            { ...input, siteElevation: bad },
+          ],
+        ),
+        [getClimatologyTool, { latitude: 42, longitude: -93, startYear: '   ', endYear: 2020 }],
+        [getClimatologyTool, { latitude: 42, longitude: -93, startYear: '01', endYear: 2020 }],
+        [searchParametersTool, { community: '   ' }],
+        [searchParametersTool, { temporalResolution: '   ' }],
+        [searchParametersTool, { offset: '   ' }],
+        [searchParametersTool, { limit: '1e2' }],
+        [searchParametersTool, { limit: true }],
+        [listReferenceTool, { topic: '   ' }],
+        /** Required fields still reject "". */
+        [getTimeseriesTool, { ...input, latitude: '' }],
+        [getTimeseriesTool, { ...input, longitude: '' }],
+        [getTimeseriesTool, { ...input, startDate: '' }],
+        [getTimeseriesTool, { ...input, endDate: '' }],
+        [
+          getTimeseriesTool,
+          {
+            temporalResolution: 'monthly',
+            latitude: 42,
+            longitude: -93,
+            startYear: '',
+            endYear: 2024,
+          },
+        ],
+      ];
+
+      for (const [toolDef, args] of invalidCases) {
+        const res = await runRaw(toolDef, args);
+        expect(res.isError, `${toolDef.name} ${JSON.stringify(args)}`).toBe(true);
+        expect(res.structuredContent, `${toolDef.name} ${JSON.stringify(args)}`).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+      }
+      expect(fetcher).not.toHaveBeenCalled();
+    });
   });
 });

@@ -44,7 +44,13 @@ import {
   RegionRequestSchema,
   type Resolution,
 } from './types.js';
-import { unservedParameters } from './unserved-parameters.js';
+import {
+  customYearUnsupportedParameters,
+  DEFAULT_CLIMATOLOGY_START_YEAR,
+  resolveAliasedParameter,
+  rewriteAliasedParameters,
+  unservedParameters,
+} from './unserved-parameters.js';
 
 /** One producing operation owns this shared attempt/decoded-byte budget. */
 export type PowerCallBudget = {
@@ -543,6 +549,22 @@ export class PowerService {
         );
     }
   }
+  private normalizePointRequest(input: PowerRequest): PowerRequest {
+    const request = normalizeDateWindow(PowerRequestSchema.parse(input));
+    if (request.windSurface === 'airport_ice' || request.windSurface === 'airport ice')
+      request.windSurface = 'airportice';
+    if (request.selection.mode === 'parameters')
+      request.selection.parameters = rewriteAliasedParameters(
+        request.selection.parameters,
+        request.temporalResolution,
+      ).codes;
+    return request;
+  }
+  private normalizeRegionRequest(input: RegionRequest): RegionRequest {
+    const request = normalizeDateWindow(RegionRequestSchema.parse(input));
+    request.parameter = resolveAliasedParameter(request.parameter, request.temporalResolution);
+    return request;
+  }
   /** Validate shared scientific inputs and references without fetching observations. */
   async validateRequest(
     request: PowerRequest | RegionRequest,
@@ -550,11 +572,9 @@ export class PowerService {
     budget = this.createCallBudget(ctx),
   ): Promise<void> {
     await this.prepare(
-      normalizeDateWindow(
-        'latitude' in request
-          ? PowerRequestSchema.parse(request)
-          : RegionRequestSchema.parse(request),
-      ),
+      'latitude' in request
+        ? this.normalizePointRequest(request)
+        : this.normalizeRegionRequest(request),
       ctx,
       budget,
     );
@@ -563,7 +583,7 @@ export class PowerService {
     request: PowerRequest | RegionRequest,
     ctx: Context,
     budget: PowerCallBudget,
-  ): Promise<string[]> {
+  ): Promise<{ codes: string[]; dictionary: ParameterDictionary }> {
     this.validateWindow(request);
     if ('selection' in request) {
       if (
@@ -657,6 +677,27 @@ export class PowerService {
         product.end ?? local.end,
       );
     }
+    if (
+      request.temporalResolution === 'climatology' &&
+      'startYear' in request &&
+      request.startYear !== undefined &&
+      request.endYear !== undefined
+    ) {
+      const defaultEndYear = product.end ? Number(product.end) : undefined;
+      const isDefaultPeriod =
+        request.startYear === DEFAULT_CLIMATOLOGY_START_YEAR &&
+        defaultEndYear !== undefined &&
+        request.endYear === defaultEndYear;
+      if (!isDefaultPeriod) {
+        const restricted = customYearUnsupportedParameters(codes, defaultEndYear);
+        if (restricted)
+          throw powerError(
+            'unsupported_parameter',
+            `NASA POWER serves ${restricted.parameters.join(', ')} only for the precomputed climatology period${defaultEndYear !== undefined ? ` (${DEFAULT_CLIMATOLOGY_START_YEAR}–${defaultEndYear})` : ''}, not custom years ${request.startYear}–${request.endYear}.`,
+            { parameters: restricted.parameters, recovery: { hint: restricted.recovery } },
+          );
+      }
+    }
     const dictionary = await this.dictionary(
       request.community,
       request.temporalResolution,
@@ -674,7 +715,7 @@ export class PowerService {
         `Unsupported parameters: ${unsupported.join(', ')}`,
         { parameters: unsupported },
       );
-    return codes;
+    return { codes, dictionary };
   }
   private url(request: PowerRequest | RegionRequest, codes: string[]): URL {
     const url = new URL(
@@ -723,20 +764,21 @@ export class PowerService {
     ctx: Context,
     budget = this.createCallBudget(ctx),
   ): Promise<PowerDataset> {
-    const request = normalizeDateWindow(PowerRequestSchema.parse(input));
-    if (request.windSurface === 'airport_ice' || request.windSurface === 'airport ice')
-      request.windSurface = 'airportice';
-    if (request.selection.mode === 'parameters')
-      request.selection.parameters = [...new Set(request.selection.parameters)];
-    const codes = await this.prepare(request, ctx, budget);
+    const request = this.normalizePointRequest(input);
+    const { codes, dictionary } = await this.prepare(request, ctx, budget);
     const url = this.url(request, codes);
     const result = await this.load(url, PointPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs);
-    const dataset = normalizePoint(result.value, request, {
-      endpointUrl: url.toString(),
-      fetchedAt: result.fetchedAt,
-      cacheHit: result.cacheHit,
-      effectiveParameters: codes,
-    });
+    const dataset = normalizePoint(
+      result.value,
+      request,
+      {
+        endpointUrl: url.toString(),
+        fetchedAt: result.fetchedAt,
+        cacheHit: result.cacheHit,
+        effectiveParameters: codes,
+      },
+      dictionary,
+    );
     this.remaining(budget);
     return dataset;
   }
@@ -759,15 +801,20 @@ export class PowerService {
           },
         },
       );
-    const request = normalizeDateWindow(RegionRequestSchema.parse(input));
-    const codes = await this.prepare(request, ctx, budget);
+    const request = this.normalizeRegionRequest(input);
+    const { codes, dictionary } = await this.prepare(request, ctx, budget);
     const url = this.url(request, codes);
     const result = await this.load(url, RegionPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs);
-    const dataset = normalizeRegion(result.value, request, {
-      endpointUrl: url.toString(),
-      fetchedAt: result.fetchedAt,
-      cacheHit: result.cacheHit,
-    });
+    const dataset = normalizeRegion(
+      result.value,
+      request,
+      {
+        endpointUrl: url.toString(),
+        fetchedAt: result.fetchedAt,
+        cacheHit: result.cacheHit,
+      },
+      dictionary,
+    );
     this.remaining(budget);
     return dataset;
   }

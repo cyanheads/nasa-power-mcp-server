@@ -1,11 +1,17 @@
 /** @fileoverview Native staging, isolation and workload contracts. @module tests/services/canvas/canvas-service */
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createInMemoryStorage,
+  createMockContext,
+  getEnrichment,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POWER_LIMITS } from '@/config/server-config.js';
+import { formatFaithfully } from '@/services/canvas/format.js';
 import {
   type CanvasService,
+  composeNotices,
   createCanvasService,
   type ProducerLease,
 } from '@/services/canvas/index.js';
@@ -338,14 +344,20 @@ describe('CanvasService with DuckDB', () => {
     );
   });
   it.each([false, true])(
-    'offers only available canvas-count recovery when drop is %s',
+    'offers only available canvas-count recovery when drop is %s and still carries rowCount, inlineRows and calls: []',
     async (dropEnabled) => {
       await fixture.close();
       fixture = await nativeFixture(dropEnabled);
       for (let i = 0; i < POWER_LIMITS.canvasesPerTenant; i++) await stage();
-      await expect(stage()).rejects.toMatchObject({
+      const refusal = await stage().catch((error: McpError) => error);
+      expect(refusal).toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
         data: {
           reason: 'canvas_capacity_exhausted',
+          retryable: true,
+          rowCount: 400,
+          inlineRows: expect.any(Number),
+          calls: [],
           recovery: {
             hint: dropEnabled
               ? 'Reuse an explicit live canvas_id, drop all tables from a canvas, or wait for canvas expiry.'
@@ -353,8 +365,235 @@ describe('CanvasService with DuckDB', () => {
           },
         },
       });
+      expect((refusal as McpError).message).toMatch(
+        /\nrowCount: 400\ninlineRows: \d+\ncalls: \[\]$/,
+      );
     },
   );
+
+  it('composes unique non-empty trimmed notices in order', () => {
+    expect(composeNotices()).toBeUndefined();
+    expect(composeNotices(undefined, '', '   ')).toBeUndefined();
+    expect(composeNotices('  First notice. ', undefined, 'Second notice.', 'First notice.')).toBe(
+      'First notice. Second notice.',
+    );
+  });
+
+  it('counts splitNotice in split planning while excluding non-persistent notice from split sizing', async () => {
+    const disabled = createCanvasService({
+      storage: fixture.storage,
+      config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+    });
+    const seenOutputs: object[] = [];
+    const customSplit = (fits: (output: object) => boolean) => {
+      const probe = { probe: true };
+      fits(probe);
+      return { inlineRows: 10, calls: [{ startDate: '2024-01-01', endDate: '2024-01-02' }] };
+    };
+    const originalFits = (disabled as unknown as { fits(o: object): boolean }).fits.bind(disabled);
+    vi.spyOn(disabled as unknown as { fits(o: object): boolean }, 'fits').mockImplementation(
+      (output: object) => {
+        if ('probe' in output) seenOutputs.push(output);
+        return originalFits(output);
+      },
+    );
+    try {
+      const refusal = await disabled
+        .present(dataset(), undefined, fixture.ctx, source, {
+          split: customSplit,
+          notice: 'Deferral notice.',
+          splitNotice: 'Persistent data notice.',
+        })
+        .catch((error: McpError) => error);
+      expect(refusal).toMatchObject({
+        data: {
+          reason: 'canvas_required',
+          recovery: { hint: expect.stringContaining('Deferral notice.') },
+        },
+      });
+      expect(seenOutputs).toEqual([{ probe: true, notice: 'Persistent data notice.' }]);
+
+      seenOutputs.length = 0;
+      const noSplitNotice = await disabled
+        .present(dataset(), undefined, fixture.ctx, source, {
+          split: customSplit,
+          notice: 'Deferral only.',
+        })
+        .catch((error: McpError) => error);
+      expect(noSplitNotice).toMatchObject({
+        data: {
+          reason: 'canvas_required',
+          recovery: { hint: expect.stringContaining('Deferral only.') },
+        },
+      });
+      expect(seenOutputs).toEqual([{ probe: true }]);
+    } finally {
+      await disabled.shutdown();
+    }
+  });
+
+  it('verifies canvas tokens pre-fetch without rejecting for busy or table cap', async () => {
+    const handle = (await stage()).dataset!;
+    await expect(
+      fixture.service.verifyCanvasToken(undefined, fixture.ctx),
+    ).resolves.toBeUndefined();
+    await expect(
+      fixture.service.verifyCanvasToken(handle.canvas_id, fixture.ctx),
+    ).resolves.toBeUndefined();
+    await expect(
+      fixture.service.verifyCanvasToken('abcdefghij', fixture.ctx),
+    ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+    await expect(
+      fixture.service.verifyCanvasToken(handle.canvas_id, createMockContext({ tenantId: 'other' })),
+    ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+
+    // Fill to table cap: pre-fetch verify still passes
+    for (let i = 1; i < POWER_LIMITS.tablesPerCanvas; i++)
+      await fixture.service.present(dataset(), handle.canvas_id, fixture.ctx, source);
+    await expect(
+      fixture.service.verifyCanvasToken(handle.canvas_id, fixture.ctx),
+    ).resolves.toBeUndefined();
+
+    // Sliding-TTL expiry caught pre-sweep
+    fixture.advance(POWER_LIMITS.canvasTtlMs + 1);
+    await expect(
+      fixture.service.verifyCanvasToken(handle.canvas_id, fixture.ctx),
+    ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+
+    // Absolute-cap expiry caught pre-sweep even when touched within sliding TTL
+    const absHandle = (await stage()).dataset!;
+    for (let elapsed = 0; elapsed < POWER_LIMITS.canvasAbsoluteTtlMs; elapsed += 30 * 60_000) {
+      fixture.advance(30 * 60_000);
+      if (elapsed + 30 * 60_000 < POWER_LIMITS.canvasAbsoluteTtlMs) {
+        await fixture.service.verifyCanvasToken(absHandle.canvas_id, fixture.ctx);
+      }
+    }
+    fixture.advance(1);
+    await expect(
+      fixture.service.verifyCanvasToken(absHandle.canvas_id, fixture.ctx),
+    ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+
+    // Column metadata omits own `units` key when parameter has no units
+    const unitless = dataset();
+    unitless.parameters = [
+      { code: 'T2M', valueKind: 'number', extra: {} },
+      { code: 'ORT', units: 'direction', valueKind: 'orientation', extra: {} },
+    ];
+    const unitlessHandle = (await fixture.service.present(unitless, undefined, fixture.ctx, source))
+      .dataset!;
+    const t2mColumn = unitlessHandle.columns.find((col) => col.name === 'T2M');
+    expect(t2mColumn).toBeDefined();
+    expect(Object.hasOwn(t2mColumn!, 'units')).toBe(false);
+
+    // Already aborted signal rejects with AbortError
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      fixture.service.verifyCanvasToken(handle.canvas_id, {
+        ...fixture.ctx,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('handles #55 inline-with-canvas_id edge cases: 0 rows, >40k handle fallback, busy, preview fallback, mid-fetch expiry, and abort', async () => {
+    const seed = (await stage()).dataset!;
+
+    // 1. 0 rows -> returns inline with dataset null and notice (never dataset_limit)
+    const emptyCtx = createMockContext();
+    const emptyOut = await fixture.service.present(dataset(0), seed.canvas_id, emptyCtx, source, {
+      notice: 'Base notice.',
+    });
+    expect(emptyOut).toMatchObject({ rowCount: 0, rows: [], dataset: null });
+    expect(getEnrichment(emptyCtx)?.notice).toContain('Base notice.');
+    expect(getEnrichment(emptyCtx)?.notice).toContain('0 rows');
+
+    // 2. Full rows + handle > 40k, but 1..20 preview + handle <= 40k -> stages with preview
+    const small50 = dataset(50);
+    const measure = (value: object) =>
+      Math.max(
+        JSON.stringify(value).length,
+        formatFaithfully(value).reduce((sum, block) => sum + block.text.length, 0),
+      );
+    const inlineSize = measure({ ...small50, rowCount: 50, dataset: null });
+    const padPreview = 40_000 - inlineSize - 200;
+    const tightForAllRows = {
+      ...small50,
+      metadata: { ...small50.metadata, pad: 'x'.repeat(padPreview) },
+    };
+    expect(measure({ ...tightForAllRows, rowCount: 50, dataset: null })).toBeLessThanOrEqual(
+      40_000,
+    );
+    const previewStaged = await fixture.service.present(
+      tightForAllRows,
+      seed.canvas_id,
+      createMockContext(),
+      source,
+    );
+    expect(previewStaged.dataset).toMatchObject({ canvas_id: seed.canvas_id, rowCount: 50 });
+    expect(previewStaged.rows.length).toBeGreaterThan(0);
+    expect(previewStaged.rows.length).toBeLessThan(50);
+    expect(previewStaged.rows.length).toBeLessThanOrEqual(20);
+
+    // 3. Even 1 row + handle > 40k -> returns complete inline rows with dataset null and notice
+    const oneRow = dataset(1);
+    const oneInlineSize = measure({ ...oneRow, rowCount: 1, dataset: null });
+    const nearCap = {
+      ...oneRow,
+      metadata: { ...oneRow.metadata, pad: 'x'.repeat(40_000 - oneInlineSize - 50) },
+    };
+    expect(measure({ ...nearCap, rowCount: 1, dataset: null })).toBeLessThanOrEqual(40_000);
+    const budgetCtx = createMockContext();
+    const budgetOut = await fixture.service.present(nearCap, seed.canvas_id, budgetCtx, source);
+    expect(budgetOut).toMatchObject({ rowCount: 1, rows: nearCap.rows, dataset: null });
+    expect(getEnrichment(budgetCtx)?.notice).toContain('without staging');
+
+    // 4. Busy canvas on inline call -> returns complete inline with dataset null and notice
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const origQuery = fixture.provider.query.bind(fixture.provider);
+    vi.spyOn(fixture.provider, 'query').mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return origQuery(...args);
+    });
+    const inFlight = fixture.service.query(seed.canvas_id, { sql: 'SELECT 1' }, fixture.ctx);
+    await entered.promise;
+    try {
+      const busyCtx = createMockContext();
+      const busyOut = await fixture.service.present(dataset(2), seed.canvas_id, busyCtx, source, {
+        notice: 'Caller notice.',
+      });
+      expect(busyOut).toMatchObject({ rowCount: 2, dataset: null });
+      expect(getEnrichment(busyCtx)?.notice).toContain('Caller notice.');
+      expect(getEnrichment(busyCtx)?.notice).toContain('busy');
+    } finally {
+      release.resolve();
+      await inFlight;
+    }
+
+    // 5. Cancellation during staging on inline call rethrows AbortError (never degrades!)
+    const abortCtrl = new AbortController();
+    const origReg = fixture.provider.registerTable.bind(fixture.provider);
+    vi.spyOn(fixture.provider, 'registerTable').mockImplementationOnce(async (...args) => {
+      abortCtrl.abort();
+      return origReg(...args);
+    });
+    await expect(
+      fixture.service.present(
+        dataset(2),
+        seed.canvas_id,
+        createMockContext({ signal: abortCtrl.signal }),
+        source,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    // 6. Mid-fetch sliding-TTL expiry throws canvas_not_found even on 0-row result
+    fixture.advance(POWER_LIMITS.canvasTtlMs + 1);
+    await expect(
+      fixture.service.present(dataset(0), seed.canvas_id, createMockContext(), source),
+    ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+  });
   it('refuses disabled native staging and over-bound rows without partial success', async () => {
     const service = createCanvasService({
       storage: fixture.storage,

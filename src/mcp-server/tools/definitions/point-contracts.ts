@@ -1,21 +1,23 @@
 /** @fileoverview Shared point output and source presentation. @module mcp-server/tools/definitions/point-contracts */
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { z } from '@cyanheads/mcp-ts-core';
-import { getCanvasService } from '@/services/canvas/index.js';
+import { composeNotices, getCanvasService } from '@/services/canvas/index.js';
 import { estimatePointBytes } from '@/services/canvas/producer-estimate.js';
 import {
   DatasetHandleSchema,
+  datasetNotices,
   getPowerService,
   normalizeDateWindow,
   PowerDatasetSchema,
   type PowerRequest,
 } from '@/services/power/index.js';
+import { rewriteAliasedParameters } from '@/services/power/unserved-parameters.js';
 
 /** Full scientific envelope with exact row count and optional staged pointers. */
 export const PointOutputSchema = PowerDatasetSchema.extend({
   rowCount: z.number().int().describe('Exact full normalized observation count'),
   dataset: DatasetHandleSchema.nullable().describe(
-    'Full-table handle when observations exceed inline budget; null otherwise',
+    'Full-table handle when observations are staged (on overflow or when canvas_id is supplied under DuckDB); null when returned inline without staging',
   ),
   summaryCount: z
     .number()
@@ -28,14 +30,20 @@ export const PointOutputSchema = PowerDatasetSchema.extend({
 });
 
 /** Source retrieval and presentation share one producer reservation and the deadline started at tool entry. */
-export function presentPoint(
+export async function presentPoint(
   request: PowerRequest,
   canvasId: string | undefined,
   ctx: Context,
   sourceTool: string,
 ) {
   const normalized = normalizeDateWindow(request);
+  const aliasNotice =
+    normalized.selection.mode === 'parameters'
+      ? rewriteAliasedParameters(normalized.selection.parameters, normalized.temporalResolution)
+          .notice
+      : undefined;
   const canvas = getCanvasService();
+  await canvas.verifyCanvasToken(canvasId, ctx);
   return canvas.withProducer(estimatePointBytes(normalized), ctx, async (producerCtx, lease) => {
     const power = getPowerService();
     const budget = power.createCallBudget(producerCtx, false, {
@@ -43,12 +51,16 @@ export function presentPoint(
       onHeldBytes: lease.bodyBytes,
     });
     const callCtx = { ...producerCtx, signal: budget.signal };
+    const dataset = await power.point(normalized, callCtx, budget);
+    const dataNotice = composeNotices(aliasNotice, datasetNotices(dataset));
     return canvas.presentPoint(
-      await power.point(normalized, callCtx, budget),
+      dataset,
       canvasId,
       callCtx,
       sourceTool,
       lease,
+      dataNotice,
+      dataNotice,
     );
   });
 }

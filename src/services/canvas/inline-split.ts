@@ -491,6 +491,14 @@ export function comparisonSplit<T extends ComparisonShape>(dataset: T): SplitPla
   };
 }
 
+/** Unique changed request keys formatted as an English list (`a, b and c`). */
+function changedFields(calls: Record<string, unknown>[]): string {
+  const fields = [...new Set(calls.flatMap((call) => Object.keys(call)))];
+  return fields.length > 1
+    ? `${fields.slice(0, -1).join(', ')} and ${fields.at(-1)}`
+    : (fields[0] ?? '');
+}
+
 /** Caller-facing recovery naming the measured size, the inline capacity and the split. */
 export function splitRecovery(rowCount: number, split: InlineSplit): string {
   if (split.inlineRows === 0)
@@ -498,8 +506,21 @@ export function splitRecovery(rowCount: number, split: InlineSplit): string {
   const size = `The complete result has ${rowCount} rows and at most ${split.inlineRows} fit inline in one call.`;
   if (!split.calls.length)
     return `${size} No split of this request fits inline; request fewer parameters or a smaller window, region or site list, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb to stage it whole.`;
-  const fields = [...new Set(split.calls.flatMap((call) => Object.keys(call)))];
-  const named =
-    fields.length > 1 ? `${fields.slice(0, -1).join(', ')} and ${fields.at(-1)}` : fields[0];
-  return `${size} Re-send it as the ${split.calls.length} calls listed in calls, each changing only ${named} and each fitting inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb to stage it whole.`;
+  return `${size} Re-send it as the ${split.calls.length} calls listed in calls, each changing only ${changedFields(split.calls)} and each fitting inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb to stage it whole.`;
+}
+
+/** Caller-facing recovery for a process or tenant canvas-count refusal; never recommends duckdb. */
+export function splitCapacityRecovery(
+  rowCount: number,
+  split: InlineSplit,
+  dropEnabled: boolean,
+): string {
+  if (!split.calls.length)
+    return dropEnabled
+      ? 'Reuse an explicit live canvas_id, drop all tables from a canvas, or wait for canvas expiry.'
+      : 'Reuse an explicit live canvas_id, or wait for canvas expiry.';
+  const fallback = dropEnabled
+    ? 'reuse an explicit live canvas_id, drop all tables from a canvas, or wait for canvas expiry'
+    : 'reuse an explicit live canvas_id, or wait for canvas expiry';
+  return `The complete result has ${rowCount} rows and at most ${split.inlineRows} fit inline in one call. Re-send it as the ${split.calls.length} calls listed in calls, each changing only ${changedFields(split.calls)} and each fitting inline, or ${fallback}.`;
 }

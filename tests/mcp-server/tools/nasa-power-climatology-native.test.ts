@@ -81,13 +81,21 @@ const monthlyArgs = {
 const readFixture = async (name: string) =>
   JSON.parse(await readFile(new URL(`../../fixtures/${name}`, import.meta.url), 'utf8'));
 const readWide = () => readFixture('hour-wide-climatology.json');
+const fixtureDictionary = Object.fromEntries(
+  [...parameters, ...wideCodes, ...monthlyArgs.selection.parameters].map((code) => [code, {}]),
+);
 /** The complete dataset the current capture normalizes to for a request. */
 const normalized = (request: object = { ...wideArgs, temporalResolution: 'climatology' }) =>
-  normalizePoint(PointPayloadSchema.parse(raw), PowerRequestSchema.parse(request), {
-    endpointUrl: 'https://power.larc.nasa.gov/',
-    fetchedAt: '2026-10-29T00:00:00Z',
-    cacheHit: false,
-  });
+  normalizePoint(
+    PointPayloadSchema.parse(raw),
+    PowerRequestSchema.parse(request),
+    {
+      endpointUrl: 'https://power.larc.nasa.gov/',
+      fetchedAt: '2026-10-29T00:00:00Z',
+      cacheHit: false,
+    },
+    fixtureDictionary,
+  );
 /** Every summary the captured wide profile normalizes to, in response order. */
 const wideSummaries = () => normalized().summaries;
 let fixture: Awaited<ReturnType<typeof nativeFixture>>;

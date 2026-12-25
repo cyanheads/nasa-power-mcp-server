@@ -1,10 +1,11 @@
 /** @fileoverview Retrieve complete point climatology data. @module mcp-server/tools/definitions/nasa-power-get-climatology.tool */
-import { tool } from '@cyanheads/mcp-ts-core';
+import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatFaithfully } from '@/services/canvas/format.js';
 import {
   NormalizedClimatologyRequestSchema,
+  optionalBlank,
   PowerRequestSchema,
   RECOVERIES,
 } from '@/services/power/index.js';
@@ -13,11 +14,12 @@ import { PointOutputSchema, presentPoint } from './point-contracts.js';
 export const getClimatologyTool = tool('nasa_power_get_climatology', {
   title: 'Get NASA POWER climatology',
   description:
-    'Retrieve complete monthly and annual climatology at latitude/longitude. Optionally supply both startYear and endYear, covering at least two calendar years; omitted years use the source product range. Use nasa_power_list_reference for presets and tilted solar aliases. Small profiles remain inline; larger profiles return a complete table handle and bounded preview, preserving orientation text. Oversized summaries stage as summaryDataset with exact summaryCount, queried in summaryIndex order. Supply canvas_id to reuse a returned workspace.',
+    'Retrieve complete monthly and annual climatology at latitude/longitude. Optionally supply both startYear and endYear, covering at least two calendar years; omitted years use the source product range. Use nasa_power_list_reference for presets and tilted solar aliases. Small profiles remain inline unless a live canvas_id is supplied under DuckDB, in which case they stage onto that canvas too; larger profiles return a complete table handle and bounded preview, preserving orientation text. Oversized summaries stage as summaryDataset with exact summaryCount, queried in summaryIndex order.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: PowerRequestSchema.options[3].omit({ temporalResolution: true }).extend({
-    canvas_id: CanvasIdSchema.optional().describe(
-      'Reuse a returned canvas token for an oversized profile',
+    canvas_id: optionalBlank(
+      CanvasIdSchema.optional(),
+      'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting profiles onto that canvas for SQL joins',
     ),
   }),
   output: PointOutputSchema.extend({
@@ -25,6 +27,14 @@ export const getClimatologyTool = tool('nasa_power_get_climatology', {
       'Normalized climatology request and corrections',
     ),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Non-fatal guidance, such as UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
+      ),
+  },
   errors: [
     {
       reason: 'canvas_required',

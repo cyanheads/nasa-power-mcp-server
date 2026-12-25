@@ -1077,3 +1077,425 @@ describe('provenance headers held with a cached body', () => {
     expect([refreshed.metadata.sources, hit.metadata.sources]).toEqual([undefined, undefined]);
   });
 });
+
+describe('characterization of untouched IMERG_PRECTOT and omitted-year climatology zones', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-19T00:00:00Z'));
+  });
+  afterEach(() => {
+    for (const instance of services) instance.dispose();
+    services = [];
+    vi.useRealTimers();
+  });
+
+  it('passes IMERG_PRECTOT unchanged at daily and hourly resolutions', async () => {
+    for (const temporalResolution of ['daily', 'hourly'] as const) {
+      const fetcher = vi.fn<typeof fetch>(async (url) => {
+        const path = String(url);
+        if (path.includes('/parameters?')) return Response.json({ IMERG_PRECTOT: {} });
+        if (path.endsWith('/configuration'))
+          return Response.json({ settings: { start: '2001-01-01', end: '2026-10-19' } });
+        return Response.json({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [-93.62, 42.02, 310.22] },
+          properties: {
+            parameter: {
+              IMERG_PRECTOT:
+                temporalResolution === 'daily' ? { '20220701': 1.5 } : { '2022070100': 0.2 },
+            },
+          },
+          header: { fill_value: -999 },
+          parameters: { IMERG_PRECTOT: { units: 'mm/day' } },
+        });
+      });
+      const pending = service(fetcher).point(
+        daily({
+          temporalResolution,
+          startDate: '2022-07-01',
+          endDate: '2022-07-01',
+          selection: { mode: 'parameters', parameters: ['IMERG_PRECTOT'] },
+        }),
+        createMockContext(),
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      const result = await pending;
+      expect(new URL(String(fetcher.mock.calls.at(-1)?.[0])).searchParams.get('parameters')).toBe(
+        'IMERG_PRECTOT',
+      );
+      expect(result.omittedParameters).toEqual([]);
+    }
+  });
+
+  it('allows omitted-year climatology for T_ZONES, TM_ZONES, H_ZONES and CD_DB_EXTREME_MAX_05', async () => {
+    const codes = ['T_ZONES', 'TM_ZONES', 'H_ZONES', 'CD_DB_EXTREME_MAX_05'];
+    const fetcher = vi.fn<typeof fetch>(async (url) => {
+      const path = String(url);
+      if (path.includes('/parameters?'))
+        return Response.json(Object.fromEntries(codes.map((code) => [code, {}])));
+      if (path.endsWith('/configuration'))
+        return Response.json({
+          settings: { start: '1981-01-01T00:00:00', end: '2025-12-31T00:00:00' },
+        });
+      return Response.json({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [-93.62, 42.02, 310.22] },
+        properties: {
+          parameter: Object.fromEntries(codes.map((code) => [code, { JAN: -999, ANN: 5 }])),
+        },
+        header: { fill_value: -999 },
+        parameters: {
+          T_ZONES: { units: 'zones' },
+          TM_ZONES: { units: 'zones' },
+          H_ZONES: { units: 'zones' },
+          CD_DB_EXTREME_MAX_05: { units: 'C' },
+        },
+      });
+    });
+    const pending = service(fetcher).point(
+      daily({
+        temporalResolution: 'climatology',
+        startDate: undefined,
+        endDate: undefined,
+        selection: { mode: 'parameters', parameters: codes },
+      }),
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+    const result = await pending;
+    expect(result.omittedParameters).toEqual([]);
+    expect(result.rows.find((row) => row.periodKey === 'ANN')?.H_ZONES).toBe(5);
+  });
+});
+
+describe('monthly/climatology statistic metadata (#50)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-19T00:00:00Z'));
+  });
+  afterEach(() => {
+    for (const instance of services) instance.dispose();
+    services = [];
+    vi.useRealTimers();
+  });
+
+  const dict = {
+    T2M: {},
+    T2M_MAX: {},
+    T2M_MIN: {},
+    T2M_MAX_AVG: {},
+    T2M_MIN_AVG: {},
+    T2M_RANGE: {},
+    ALLSKY_SFC_SW_DWN: {},
+    ALLSKY_SFC_SW_DWN_HR: {},
+    ALLSKY_SFC_SW_DWN_HR_MAX: {},
+    SI_TILTED_MAX: {},
+    SI_TRACKER_MIN: {},
+    INSOL_CONSEC_2_MIN: {},
+  };
+
+  it.each(['monthly', 'climatology'] as const)(
+    'populates statistic for whole-day extreme/range codes at %s and omits it on non-qualifying codes',
+    async (temporalResolution) => {
+      const periodKey = temporalResolution === 'monthly' ? '202401' : 'JAN';
+      const selected =
+        temporalResolution === 'monthly'
+          ? [
+              'T2M',
+              'T2M_MAX',
+              'T2M_MIN',
+              'T2M_MAX_AVG',
+              'T2M_MIN_AVG',
+              'T2M_RANGE',
+              'INSOL_CONSEC_2_MIN',
+            ]
+          : [
+              'T2M',
+              'T2M_MAX',
+              'T2M_MIN',
+              'T2M_MAX_AVG',
+              'T2M_MIN_AVG',
+              'T2M_RANGE',
+              'ALLSKY_SFC_SW_DWN_HR_MAX',
+              'SI_TILTED_MAX',
+              'SI_TRACKER_MIN',
+              'INSOL_CONSEC_2_MIN',
+            ];
+      const returnedSeries: Record<string, Record<string, number>> = {
+        T2M: { [periodKey]: 10 },
+        T2M_MAX: { [periodKey]: 25 },
+        T2M_MIN: { [periodKey]: -5 },
+        T2M_MAX_AVG: { [periodKey]: 18 },
+        T2M_MIN_AVG: { [periodKey]: 2 },
+        T2M_RANGE: { [periodKey]: 16 },
+        INSOL_CONSEC_2_MIN: { [periodKey]: 1 },
+        ...(temporalResolution === 'climatology'
+          ? {
+              ALLSKY_SFC_SW_DWN_00_MAX: { [periodKey]: 0 },
+              SI_TILTED_MAX_HORIZONTAL: { [periodKey]: 5 },
+              SI_TRACKER_MIN_DUAL: { [periodKey]: 3 },
+            }
+          : {}),
+      };
+      const fetcher = vi.fn<typeof fetch>(async (url) => {
+        const path = String(url);
+        if (path.includes('/parameters?')) return Response.json(dict);
+        if (path.endsWith('/configuration'))
+          return Response.json({ settings: { start: '1981-01-01', end: '2025-12-31' } });
+        return Response.json({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [-93.62, 42.02, 310] },
+          properties: { parameter: returnedSeries },
+          header: { fill_value: -999 },
+          parameters: Object.fromEntries(
+            Object.keys(returnedSeries).map((code) => [code, { units: 'C' }]),
+          ),
+        });
+      });
+      const pending = service(fetcher).point(
+        daily({
+          temporalResolution,
+          startDate: undefined,
+          endDate: undefined,
+          ...(temporalResolution === 'monthly' ? { startYear: 2024, endYear: 2024 } : {}),
+          selection: { mode: 'parameters', parameters: selected },
+        }),
+        createMockContext(),
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      const result = await pending;
+      /** Zero extra HTTP calls: exactly config + dictionary + point. */
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      const stat = (code: string) => result.parameters.find((p) => p.code === code)?.statistic;
+      expect(stat('T2M_MAX')).toContain(
+        temporalResolution === 'monthly' ? 'YYYY13' : 'every year of the period',
+      );
+      expect(stat('T2M_MIN')).toContain(
+        temporalResolution === 'monthly' ? 'YYYY13' : 'every year of the period',
+      );
+      expect(stat('T2M_MAX_AVG')).toContain(
+        temporalResolution === 'monthly' ? 'day-weighted' : 'average monthly T2M_MAX_AVG',
+      );
+      expect(stat('T2M_MIN_AVG')).toContain(
+        temporalResolution === 'monthly' ? 'day-weighted' : 'average monthly T2M_MIN_AVG',
+      );
+      expect(stat('T2M_RANGE')).toContain('Mean daily range');
+      for (const omitted of [
+        'T2M',
+        'INSOL_CONSEC_2_MIN',
+        ...(temporalResolution === 'climatology'
+          ? ['ALLSKY_SFC_SW_DWN_00_MAX', 'SI_TILTED_MAX_HORIZONTAL', 'SI_TRACKER_MIN_DUAL']
+          : []),
+      ]) {
+        expect(stat(omitted), omitted).toBeUndefined();
+      }
+    },
+  );
+});
+
+describe('custom-year climatology refusal and PRECTOT aliasing (#51)', () => {
+  const zoneCodes = ['T_ZONES', 'TM_ZONES', 'H_ZONES'] as const;
+  const returnPeriodCodes = (['DB', 'WB'] as const).flatMap((kind) =>
+    (['MAX', 'MIN'] as const).flatMap((stat) =>
+      (['05', '10', '20', '50'] as const).map((period) => `CD_${kind}_EXTREME_${stat}_${period}`),
+    ),
+  );
+  const allRestricted = [...zoneCodes, ...returnPeriodCodes];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-19T00:00:00Z'));
+  });
+  afterEach(() => {
+    for (const instance of services) instance.dispose();
+    services = [];
+    vi.useRealTimers();
+  });
+
+  const makeFetcher = (
+    settings: Record<string, unknown> = {
+      start: '1981-01-01T00:00:00',
+      end: '2025-12-31T00:00:00',
+    },
+  ) =>
+    vi.fn<typeof fetch>(async (url) => {
+      const path = String(url);
+      if (path.endsWith('/configuration')) return Response.json({ settings });
+      if (path.includes('/parameters?'))
+        return Response.json(
+          Object.fromEntries(
+            ['T2M', 'PRECTOT', 'PRECTOTCORR', 'IMERG_PRECTOT', ...allRestricted].map((c) => [
+              c,
+              {},
+            ]),
+          ),
+        );
+      const parsed = new URL(path);
+      const requested = (parsed.searchParams.get('parameters') ?? '').split(',');
+      const seriesKey = path.includes('/climatology/')
+        ? 'ANN'
+        : path.includes('/hourly/')
+          ? '2022070100'
+          : '20220701';
+      if (path.includes('/regional?'))
+        return Response.json({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'Point', coordinates: [-93.5, 41.5, 300] },
+              properties: {
+                parameter: Object.fromEntries(requested.map((c) => [c, { [seriesKey]: 1.2 }])),
+              },
+            },
+          ],
+          header: { fill_value: -999 },
+          parameters: Object.fromEntries(requested.map((c) => [c, { units: 'mm/day' }])),
+        });
+      return Response.json({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [-93.62, 42.02, 310] },
+        properties: {
+          parameter: Object.fromEntries(requested.map((c) => [c, { [seriesKey]: 5 }])),
+        },
+        header: { fill_value: -999 },
+        parameters: Object.fromEntries(
+          requested.map((c) => [c, { units: c.endsWith('_ZONES') ? 'zones' : 'C' }]),
+        ),
+      });
+    });
+
+  it.each(allRestricted)(
+    'refuses %s on custom climatology years 1991-2020 before dictionary or data fetch',
+    async (code) => {
+      const fetcher = makeFetcher();
+      const pending = service(fetcher)
+        .point(
+          daily({
+            temporalResolution: 'climatology',
+            startDate: undefined,
+            endDate: undefined,
+            startYear: 1991,
+            endYear: 2020,
+            selection: { mode: 'parameters', parameters: [code] },
+          }),
+          createMockContext(),
+        )
+        .catch((error) => error);
+      await vi.advanceTimersByTimeAsync(5000);
+      const error = await pending;
+      expect(error).toMatchObject({
+        data: {
+          reason: 'unsupported_parameter',
+          parameters: [code],
+          recovery: { hint: expect.stringContaining('Omit startYear and endYear') },
+        },
+      });
+      if (code.startsWith('CD_'))
+        expect(error.data.recovery.hint).toContain('nasa_power_get_design_conditions');
+      else expect(error.data.recovery.hint).not.toContain('nasa_power_get_design_conditions');
+      expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        '/api/temporal/climatology/configuration',
+      ]);
+    },
+  );
+
+  it('refuses sub-range 2001-2024 and mixed selections naming only affected codes, and allows explicit 2001-2025', async () => {
+    const fetcher = makeFetcher();
+    const instance = service(fetcher);
+    const subRange = instance
+      .point(
+        daily({
+          temporalResolution: 'climatology',
+          startDate: undefined,
+          endDate: undefined,
+          startYear: 2001,
+          endYear: 2024,
+          selection: { mode: 'parameters', parameters: ['T2M', 'T_ZONES'] },
+        }),
+        createMockContext(),
+      )
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5000);
+    const err = await subRange;
+    expect(err).toMatchObject({
+      data: { reason: 'unsupported_parameter', parameters: ['T_ZONES'] },
+    });
+    expect(err.message).not.toContain('T2M');
+    expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/api/temporal/climatology/configuration',
+    ]);
+
+    const explicitDefault = instance.point(
+      daily({
+        temporalResolution: 'climatology',
+        startDate: undefined,
+        endDate: undefined,
+        startYear: 2001,
+        endYear: 2025,
+        selection: { mode: 'parameters', parameters: ['T_ZONES', 'CD_DB_EXTREME_MAX_05'] },
+      }),
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+    const ok = await explicitDefault;
+    expect(ok.omittedParameters).toEqual([]);
+    expect(ok.rows.find((row) => row.periodKey === 'ANN')).toMatchObject({
+      T_ZONES: 5,
+      CD_DB_EXTREME_MAX_05: 5,
+    });
+  });
+
+  it.each([
+    ['daily', ['PRECTOT']],
+    ['daily', ['PRECTOT', 'PRECTOTCORR']],
+    ['daily', ['PRECTOTCORR', 'PRECTOT']],
+    ['hourly', ['PRECTOT']],
+    ['hourly', ['PRECTOT', 'PRECTOTCORR']],
+  ] as const)(
+    'rewrites and deduplicates %s %j to PRECTOTCORR with zero omittedParameters',
+    async (temporalResolution, parameters) => {
+      const fetcher = makeFetcher();
+      const pending = service(fetcher).point(
+        daily({
+          temporalResolution,
+          startDate: '2022-07-01',
+          endDate: '2022-07-01',
+          selection: { mode: 'parameters', parameters: [...parameters] },
+        }),
+        createMockContext(),
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      const result = await pending;
+      expect(new URL(String(fetcher.mock.calls.at(-1)?.[0])).searchParams.get('parameters')).toBe(
+        'PRECTOTCORR',
+      );
+      expect(result.omittedParameters).toEqual([]);
+      expect(result.request.selection).toMatchObject({ parameters: ['PRECTOTCORR'] });
+    },
+  );
+
+  it('rewrites regional daily PRECTOT to PRECTOTCORR with zero omittedParameters', async () => {
+    const fetcher = makeFetcher();
+    const pending = service(fetcher).region(
+      RegionRequestSchema.parse({
+        temporalResolution: 'daily',
+        latitudeMin: 41,
+        latitudeMax: 43,
+        longitudeMin: -95,
+        longitudeMax: -93,
+        startDate: '2022-07-01',
+        endDate: '2022-07-01',
+        parameter: 'PRECTOT',
+      }),
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+    const result = await pending;
+    expect(new URL(String(fetcher.mock.calls.at(-1)?.[0])).searchParams.get('parameters')).toBe(
+      'PRECTOTCORR',
+    );
+    expect(result.omittedParameters).toEqual([]);
+    expect(result.request.parameter).toBe('PRECTOTCORR');
+  });
+});

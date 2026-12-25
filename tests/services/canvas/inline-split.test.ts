@@ -7,6 +7,7 @@ import {
   prefixSplit,
   type RegionShape,
   regionSplit,
+  splitCapacityRecovery,
   splitRecovery,
 } from '@/services/canvas/inline-split.js';
 import type { ObservationRow, PowerDataset } from '@/services/power/types.js';
@@ -429,4 +430,49 @@ describe('splitRecovery', () => {
       'The complete result has 260 rows and at most 200 fit inline in one call. No split of this request fits inline; request fewer parameters or a smaller window, region or site list, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb to stage it whole.',
     );
   });
+});
+
+describe('splitCapacityRecovery', () => {
+  it.each([
+    [
+      false,
+      'The complete result has 546 rows and at most 221 fit inline in one call. Re-send it as the 2 calls listed in calls, each changing only startYear and endYear and each fitting inline, or reuse an explicit live canvas_id, or wait for canvas expiry.',
+    ],
+    [
+      true,
+      'The complete result has 546 rows and at most 221 fit inline in one call. Re-send it as the 2 calls listed in calls, each changing only startYear and endYear and each fitting inline, or reuse an explicit live canvas_id, drop all tables from a canvas, or wait for canvas expiry.',
+    ],
+  ])(
+    'leads with split calls and gates drop fallback when dropEnabled=%s',
+    (dropEnabled, expected) => {
+      const recovery = splitCapacityRecovery(
+        546,
+        {
+          inlineRows: 221,
+          calls: [
+            { startYear: 1984, endYear: 2004 },
+            { startYear: 2005, endYear: 2025 },
+          ],
+        },
+        dropEnabled,
+      );
+      expect(recovery).toBe(expected);
+      expect(recovery).not.toContain('CANVAS_PROVIDER_TYPE=duckdb');
+    },
+  );
+
+  it.each([
+    [false, 'Reuse an explicit live canvas_id, or wait for canvas expiry.'],
+    [
+      true,
+      'Reuse an explicit live canvas_id, drop all tables from a canvas, or wait for canvas expiry.',
+    ],
+  ])(
+    'preserves today recovery string on empty calls when dropEnabled=%s',
+    (dropEnabled, expected) => {
+      expect(splitCapacityRecovery(400, { inlineRows: 100, calls: [] }, dropEnabled)).toBe(
+        expected,
+      );
+    },
+  );
 });

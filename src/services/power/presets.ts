@@ -9,11 +9,17 @@ export const PRESETS = {
 } as const;
 /** Supported named parameter groups. */
 export type Preset = keyof typeof PRESETS;
-/** Non-hourly temperature extremes are source-period aggregates, not daily reconstructions. */
+/**
+ * Non-hourly agroclimatology includes period-record T2M_MAX/T2M_MIN; monthly also adds
+ * T2M_MAX_AVG/T2M_MIN_AVG (monthly means of daily highs/lows).
+ */
 export function presetParameters(preset: Preset, resolution: Resolution): string[] {
   return [
     ...PRESETS[preset],
     ...(preset === 'agroclimatology' && resolution !== 'hourly' ? ['T2M_MAX', 'T2M_MIN'] : []),
+    ...(preset === 'agroclimatology' && resolution === 'monthly'
+      ? ['T2M_MAX_AVG', 'T2M_MIN_AVG']
+      : []),
   ];
 }
 /** Canonical NASA wind surfaces and their source long names. */

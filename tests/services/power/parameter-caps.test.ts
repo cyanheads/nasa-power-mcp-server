@@ -51,12 +51,12 @@ describe('published and effective parameter caps', () => {
   it.each([getTimeseriesTool, compareLocationsTool])(
     '$name advertises hourly15 and daily/monthly20 in actual JSON Schema',
     (definition) => {
-      const schema = z.toJSONSchema(definition.input);
+      const schema = z.toJSONSchema(definition.input, { io: 'input' });
       const serialized = JSON.stringify(schema);
       const document: {
         oneOf: {
           properties: {
-            temporalResolution: { const: string };
+            temporalResolution: { const?: string; enum?: string[] };
             selection: { oneOf: { properties: { parameters?: { maxItems: number } } }[] };
           };
         }[];
@@ -67,7 +67,9 @@ describe('published and effective parameter caps', () => {
         ['monthly', 20],
       ] as const) {
         const branch = document.oneOf.find(
-          (item) => item.properties.temporalResolution.const === resolution,
+          (item) =>
+            item.properties.temporalResolution.const === resolution ||
+            item.properties.temporalResolution.enum?.includes(resolution),
         );
         const explicit = branch?.properties.selection.oneOf.find(
           (item) => item.properties.parameters,

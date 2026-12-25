@@ -35,4 +35,31 @@ describe('analytical rendering', () => {
     expect(text).toContain('``` literal');
     expect(text).toMatch(/\]\(<?https:\/\/example\.org\/a\?b=1&c=2>?\)/);
   });
+
+  it('omits undefined own properties consistently in object and array-of-objects branches', () => {
+    const uniform = formatFaithfully({
+      items: [
+        { a: 1, b: undefined },
+        { a: 2, b: undefined },
+      ],
+    })[0]!.text;
+    expect(uniform).not.toContain('` b `');
+    expect(uniform).not.toContain('undefined');
+    expect(uniform).toContain('[1],\n[2]');
+
+    const mixed = formatFaithfully({
+      items: [
+        { a: 1, b: undefined },
+        { a: 2, b: 3 },
+      ],
+    })[0]!.text;
+    expect(mixed).not.toContain('[1, ]');
+    expect(mixed).not.toContain('undefined');
+    expect(mixed).toContain('` a `: 1');
+    expect(mixed).toContain('` b `: 3');
+
+    const emptyProps = formatFaithfully({ items: [{ a: undefined }] })[0]!.text;
+    expect(emptyProps).toContain('[{}]');
+    expect(emptyProps).not.toContain('undefined');
+  });
 });

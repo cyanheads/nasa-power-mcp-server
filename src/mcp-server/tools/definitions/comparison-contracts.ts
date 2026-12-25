@@ -4,12 +4,17 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { POWER_LIMITS } from '@/config/server-config.js';
-import { getCanvasService, SummaryDatasetsSchema } from '@/services/canvas/index.js';
+import {
+  composeNotices,
+  getCanvasService,
+  SummaryDatasetsSchema,
+} from '@/services/canvas/index.js';
 import { sharedGridCells } from '@/services/canvas/inline-split.js';
 import { estimateComparisonBytes } from '@/services/canvas/producer-estimate.js';
 import {
   type CompareRequest,
   ComparisonLocationSchema,
+  comparisonNotices,
   DatasetHandleSchema,
   describePowerError,
   getPowerService,
@@ -25,6 +30,10 @@ import {
   requestedParameters,
   summarizeBuckets,
 } from '@/services/power/index.js';
+import {
+  resolveAliasedParameter,
+  rewriteAliasedParameters,
+} from '@/services/power/unserved-parameters.js';
 
 const IdentitySchema = z.object({
   locationId: z.string().describe('Stable identity assigned by input position'),
@@ -136,7 +145,9 @@ export const ComparisonOutputSchema = z.object({
     .array(ObservationRowSchema.describe('One original period with location identity'))
     .describe('Complete observations or bounded preview when staged'),
   rowCount: z.number().int().describe('Exact full merged observation count'),
-  dataset: DatasetHandleSchema.nullable().describe('Full-table handle on overflow, otherwise null'),
+  dataset: DatasetHandleSchema.nullable().describe(
+    'Full-table handle when observations are staged (on overflow or when canvas_id is supplied under DuckDB); null when returned inline without staging',
+  ),
   summaryDatasets: SummaryDatasetsSchema.optional().describe(
     'Full summary handles when summary arrays are bounded previews; summaryIndex restores original order',
   ),
@@ -148,14 +159,26 @@ export const ComparisonOutputSchema = z.object({
  * rest return as `deferredLocations` with a notice, and admission, fetching, the request echo and
  * any inline split see only the compared sites.
  */
-export function presentComparison(
+export async function presentComparison(
   request: CompareRequest,
   canvasId: string | undefined,
   ctx: Context,
 ) {
   const normalized = normalizeDateWindow(request);
-  if (normalized.selection.mode === 'parameters')
-    normalized.selection.parameters = [...new Set(normalized.selection.parameters)];
+  let aliasNotice: string | undefined;
+  if (normalized.selection.mode === 'parameters') {
+    const rewritten = rewriteAliasedParameters(
+      normalized.selection.parameters,
+      normalized.temporalResolution,
+    );
+    normalized.selection.parameters = rewritten.codes;
+    aliasNotice = rewritten.notice;
+  }
+  if (normalized.sort)
+    normalized.sort = {
+      ...normalized.sort,
+      parameter: resolveAliasedParameter(normalized.sort.parameter, normalized.temporalResolution),
+    };
   if (normalized.windSurface === 'airport_ice' || normalized.windSurface === 'airport ice')
     normalized.windSurface = 'airportice';
   const { comparedLocations } = POWER_LIMITS;
@@ -165,10 +188,11 @@ export function presentComparison(
       : comparedLocations;
   const compared = { ...normalized, locations: normalized.locations.slice(0, count) };
   const deferredLocations = normalized.locations.slice(count);
-  const notice = deferredLocations.length
+  const deferralNotice = deferredLocations.length
     ? `Input locations ${count + 1}–${normalized.locations.length} were not compared: one call compares at most ${comparedLocations} and leaves at least two for the next. Send deferredLocations as locations in a second call with every other argument unchanged, and pass the canvas_id this response returned, if any, to keep both calls' tables on one canvas. That call numbers its sites from location_1, so match sites across calls by label; sort order and possibleSharedGridCell cover only one call's sites.`
     : undefined;
   const canvas = getCanvasService();
+  await canvas.verifyCanvasToken(canvasId, ctx);
   return canvas.withProducer(estimateComparisonBytes(compared), ctx, async (producerCtx, lease) => {
     const power = getPowerService();
     const budget = power.createCallBudget(producerCtx, true, {
@@ -337,7 +361,12 @@ export function presentComparison(
             : (sort.direction === 'asc' ? 1 : -1) * (a.sortMetric - b.sortMetric),
       );
     callCtx.signal.throwIfAborted();
-    const output = await canvas.presentComparison(
+    const dataNotice = composeNotices(
+      aliasNotice,
+      comparisonNotices({ request: compared, locations, rows }),
+    );
+    const notice = composeNotices(deferralNotice, dataNotice);
+    return canvas.presentComparison(
       {
         request: compared,
         metadata: {
@@ -389,8 +418,7 @@ export function presentComparison(
       'nasa_power_compare_locations',
       lease,
       notice,
+      dataNotice,
     );
-    if (notice) ctx.enrich.notice(notice);
-    return output;
   });
 }
