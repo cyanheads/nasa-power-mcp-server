@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/nasa-power-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/nasa-power-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/nasa-power-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.7.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/nasa-power-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/nasa-power-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/nasa-power-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -72,7 +72,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 ### `nasa_power_get_climatology` <sub>tool</sub>
 
 - Point coordinates with the same selection and corrections; optional `startYear` and `endYear` together, covering at least two calendar years, otherwise the source product range. Climate-zone codes (`T_ZONES`, `TM_ZONES`, `H_ZONES`) and return-period extremes (`CD_{DB,WB}_EXTREME_{MAX,MIN}_{05,10,20,50}`) require the precomputed default period — custom years fail with `unsupported_parameter` before data fetch (omit `startYear`/`endYear`, or use `nasa_power_get_design_conditions` for custom-year return periods). No `temporalResolution` input.
-- Small profiles remain inline unless a live `canvas_id` is supplied under DuckDB, in which case they stage onto that canvas too (a stale or unknown token fails pre-fetch with `canvas_not_found`); larger profiles return a bounded preview and complete `dataset` handle, and oversized summaries stage as `summaryDataset` with an exact `summaryCount`, as in `nasa_power_get_timeseries`. Without DuckDB (`canvas_required`), or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`), an oversized refusal returns `rowCount`, `inlineRows` and inline-sized `calls`: parameter groups for a wide selection.
+- Small profiles remain inline unless a live `canvas_id` is supplied under DuckDB, in which case they stage onto that canvas too (a stale or unknown token fails pre-fetch with `canvas_not_found`); larger profiles return a bounded preview and complete `dataset` handle, and oversized summaries stage as `summaryDataset` with an exact `summaryCount`, as in `nasa_power_get_timeseries`. Without DuckDB (`canvas_required`), or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`), an oversized refusal returns `rowCount`, `inlineRows` and inline-sized `calls` (parameter groups for a wide selection), or a factored `splitPlan` (`callCount`, `groups`, `windows`, optional `skip`) when `compactSplit: true` is passed on any producing tool.
 - Group codes list only their actually returned members in `expansions`, on every data tool: `SI_EF_TILTED_SURFACE` and the distinct `SI_TILTED_AVG`, `SI_TILTED_MIN`, `SI_TILTED_MAX` groups (numeric angles and N/S orientation text included), the `SI_TRACKER_AVG`, `SI_TRACKER_MIN`, `SI_TRACKER_MAX` groups, hour-of-day `*_HR` groups (members `*_00` … `*_23`, monthly and climatology) and `*_HR_MAX` / `*_HR_MIN` groups (members `*_00_MAX` … `*_23_MAX`, climatology). A group is omitted only when none of its members return.
 
 ---
@@ -101,7 +101,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 - One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in `deferredLocations`, exactly as sent; the field appears only when locations were deferred. Send them as `locations` with every other argument unchanged, and the returned `canvas_id` to keep both calls' tables together. Sites renumber from `location_1` in each call, so match them across calls by `label`.
 - Returns successful `locations` with per-site provenance, location-tagged `rows`, annual and calendar-season `summaries`, and `failed` entries with `partial: true` when some sites fail; all-site failure returns `all_locations_failed`. `failed` and the `request` echo cover the compared sites only.
 - `possibleSharedGridCell` is a list of `{ parameters, locations }` groups: sites whose series match exactly, nulls included, for every listed parameter, so they likely read one grid cell. Grouping is per parameter because solar and meteorology use different grids; a parameter with fewer than two distinct valid values is not checked. Groups cover one call's sites.
-- Optional `sort` (`parameter`, `direction` `asc` / `desc`) orders by a selected numeric parameter with known identical units. Optional `canvas_id` stages even inline-fitting comparisons onto that live canvas under DuckDB (an unknown or expired token fails pre-fetch with `canvas_not_found`).
+- Optional `sort` (`parameter`, `direction` `asc` / `desc`) orders by a selected numeric parameter with known identical units. Optional `canvas_id` stages even inline-fitting comparisons onto that live canvas under DuckDB (an unknown or expired token fails pre-fetch with `canvas_not_found`). When an oversized comparison must split for inline execution (`canvas_required` or canvas-count `canvas_capacity_exhausted`), splits try window and site groups first and fall back to parameter groups (and combined site × parameter groups), keeping `sort.parameter` pinned and expansion aliases indivisible; pass `compactSplit: true` for a factored `splitPlan`.
 - When summaries exceed the response budget, `summaryDatasets.buckets` and `summaryDatasets.locations` point to complete SQL tables; inline summaries become whole-record previews and each location includes `summaryCount`. Query in `summaryIndex` order; the location-summary table includes `locationId`. SQL `units: null` represents an omitted source unit, not a known unit.
 
 ---
@@ -109,7 +109,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 ### `nasa_power_search_parameters` <sub>tool</sub>
 
 - `community` (default `RE`), `temporalResolution` (default `daily`), optional `filter` (up to 256 characters), `offset` and positive integer `limit` (default 20, effective cap 100 with a notice when capped).
-- Every `filter` token must match a code, name or definition across the complete dictionary before sorted pagination, ignoring case, accents and punctuation (preserving underscores and decimal numbers); a blank filter browses it. `entries`, `total`, `hasMore` and `truncated` describe the page.
+- Every `filter` token must match a code, name or definition across the complete dictionary before sorted pagination, ignoring case, accents and punctuation (preserving underscores and decimal numbers); common everyday terms (`rain`, `rainfall`, `snowfall`, `dewpoint`, `cloud cover`, `DHI`, `solar radiation`, `insolation`) also resolve to their NASA parameter codes when any remaining tokens match, with a `notice` (noting that `PRECTOTCORR` measures total precipitation and can include snow). A blank filter browses the dictionary; `entries`, `total`, `hasMore` and `truncated` describe the page.
 - Codes NASA lists but does not serve at the selected resolution, plus `PRECTOT` at hourly and daily (answered as `PRECTOTCORR`), are left out before counting and paging; a `notice` names any the filter matched, with the resolution or replacement code to request instead. Returned IMERG or TEMPO entries also carry a `notice` stating they require `timeStandard: "UTC"`.
 
 ---
@@ -123,7 +123,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 
 ### `nasa_power_dataframe_describe` <sub>tool</sub>
 
-- Required `canvas_id` from a producing response; optional `table` limits inspection to one table, otherwise every active table on the canvas (at most eight) is returned.
+- Required `canvas_id` from a producing response; optional `table` limits inspection to one table, otherwise every active table on the canvas (at most eight) is returned. Optional `compactProvenance: true` (default `false`) on whole-canvas listings (`table` omitted) emits full `provenance` once per producing call on its canonical table and `{ sourceTool, createdAt, sameAs }` on sibling summary tables; explicit `table` lookups always return full provenance.
 - Returns canvas and table expiry, SQL columns with source units, and original scientific `provenance`. Only tables in the supplied canvas are visible.
 
 ---
@@ -131,7 +131,7 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 ### `nasa_power_dataframe_query` <sub>tool</sub>
 
 - Required `canvas_id` and one read-only SELECT in `sql` (up to 16,384 characters); positive integer `rowLimit` defaults to 100 and is capped at 1,000, with an effective-cap notice for larger requests. Files, writes and system catalogs are denied, and so is a column alias or CTE named like a DuckDB metadata view (`duckdb_tables`, `pg_class`).
-- Returns `columns`, `rows`, `rowCount`, `shownCount`, `truncated` and `countSemantics` (`exact` or `materialized_prefix`). SQL has a 10-second deadline, and `rowLimit` is the only bound on the page: choose a narrower projection or a smaller limit when the output would be large.
+- Returns `columns`, `rows`, `rowCount`, `shownCount`, `truncated` and `countSemantics` (`exact` or `materialized_prefix`). Truncated results emit a continuation `notice` guiding deterministic `ORDER BY`, bare `OFFSET` paging (keeping `rowLimit` as the page cap, or adjusting existing outer `LIMIT`/`OFFSET` in place, without a trailing semicolon or `--` comment), and `SELECT COUNT(*) FROM (unpaged_query)` sizing (composed with the 1,000-row cap notice when `rowLimit` exceeds 1,000). SQL has a 10-second deadline, and `rowLimit` is the only bound on the page: choose a narrower projection or a smaller limit when the output would be large.
 - SQL mistakes retain bounded identifiers or conversion values with recovery guidance. Operational failures use generic messages; engine paths and native causes are excluded.
 
 ---
@@ -156,7 +156,7 @@ Agent-friendly output:
 
 - Scientific provenance — source API version, dataset identifiers, endpoint and access time accompany results; preserve returned units and attribute NASA POWER.
 - Explicit gaps — `omittedParameters` distinguishes an absent series from fill values; arithmetic observation means and calendar-season buckets are not climate normals, annual yields or water balances.
-- Complete datasets — inline outputs each fit 40,000 characters. Larger datasets stage all rows with a preview of at most 20 rows and a `dataset` handle; under DuckDB, supplying a live `canvas_id` also stages inline-fitting results onto that canvas (preserving all rows when rows plus handle fit 40,000 characters, or falling back inline with a notice if busy, full or empty). Unsupported requests fail with narrowing guidance, and oversized ones without DuckDB (`canvas_required`) or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`) return `rowCount`, `inlineRows` and inline-sized `calls`, instead of returning a capped source prefix.
+- Complete datasets — inline outputs each fit 40,000 characters. Larger datasets stage all rows with a preview of at most 20 rows and a `dataset` handle; under DuckDB, supplying a live `canvas_id` also stages inline-fitting results onto that canvas (preserving all rows when rows plus handle fit 40,000 characters, or falling back inline with a notice if busy, full or empty). Unsupported requests fail with narrowing guidance, and oversized ones without DuckDB (`canvas_required`) or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`) return `rowCount`, `inlineRows` and inline-sized `calls` (or a factored `splitPlan` when `compactSplit: true`), instead of returning a capped source prefix.
 
 Staging requires DuckDB and supports at most 250,000 rows, 64 parameter columns and 32 MiB of serialized rows per dataset. Canvases are process-local capabilities: pass the returned token explicitly and route later calls to the same process. Tables expire after 30 minutes with eight tables per canvas. Defaults are one idle hour and six absolute hours per canvas, four canvases per tenant, eight per process, and 256 MiB engine memory per canvas. Operators can size canvas capacity, memory and lifetime below; engine memory does not bound total RSS or temporary disk.
 
@@ -219,7 +219,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 

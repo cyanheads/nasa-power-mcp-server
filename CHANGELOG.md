@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Opt-in compact split plans and provenance, everyday search aliases, coverage and SQL paging notices, and stricter SQL checks.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-25 · ⚠️ Breaking
 
 Stage inline-fitting results on a live canvas_id (breaking for invalid tokens under DuckDB), list split calls on canvas-count refusals, add data-driven notices and period statistics, and fix regional orientation, PRECTOT/custom-year guards, search normalization, and blank inputs.
