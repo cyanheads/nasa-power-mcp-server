@@ -10,10 +10,13 @@ import {
 import { getServerConfig, POWER_LIMITS, type ServerConfig } from '../../config/server-config.js';
 import { normalizeDesignConditions, resolveDesignYears } from './design-conditions.js';
 import {
+  type DatasetLimitSurface,
+  datasetLimitError,
   describePowerError,
   powerError,
-  REFERENCE_LIMIT_RECOVERY,
   shapeError,
+  type UpstreamDataContext,
+  upstreamSizeRejectionRecovery,
   windowError,
 } from './errors.js';
 import {
@@ -208,6 +211,7 @@ export class PowerService {
     response: Response,
     signal: AbortSignal,
     budget: PowerCallBudget,
+    surface: DatasetLimitSurface,
   ): Promise<{ text: string; bytes: number }> {
     if (!response.body) return { text: '', bytes: 0 };
     const reader = response.body.getReader();
@@ -227,12 +231,29 @@ export class PowerService {
         bytes += next.value.byteLength;
         budget.decodedBytes += next.value.byteLength;
         budget.heldBytes += next.value.byteLength;
-        if (
-          bytes > POWER_LIMITS.bodyBytes ||
-          (budget.comparison && budget.decodedBytes > budget.maxBodyBytes)
-        ) {
+        if (bytes > POWER_LIMITS.bodyBytes) {
           await reader.cancel();
-          throw powerError('dataset_limit', 'NASA POWER decoded response exceeds the byte budget.');
+          throw datasetLimitError({
+            message: 'NASA POWER decoded response exceeds the byte budget.',
+            limit: 'bodyBytes',
+            unit: 'bytes',
+            threshold: POWER_LIMITS.bodyBytes,
+            measured: bytes,
+            lowerBound: true,
+            surface,
+          });
+        }
+        if (budget.comparison && budget.decodedBytes > budget.maxBodyBytes) {
+          await reader.cancel();
+          throw datasetLimitError({
+            message: 'NASA POWER decoded responses exceed the comparison byte budget.',
+            limit: 'comparisonBodyBytes',
+            unit: 'bytes',
+            threshold: budget.maxBodyBytes,
+            measured: budget.decodedBytes,
+            lowerBound: true,
+            surface: 'comparison',
+          });
         }
         try {
           text += decoder.decode(next.value, { stream: true });
@@ -255,7 +276,12 @@ export class PowerService {
     }
   }
   /** Classify a non-2xx or non-JSON body, or parse a JSON body against `schema`. */
-  private decode<T>(response: Response, text: string, schema: z.ZodType<T>): T {
+  private decode<T>(
+    response: Response,
+    text: string,
+    schema: z.ZodType<T>,
+    dataContext?: UpstreamDataContext,
+  ): T {
     if (!response.ok) {
       let diagnostics: unknown;
       try {
@@ -263,15 +289,17 @@ export class PowerService {
       } catch {
         diagnostics = text.slice(0, 4_096);
       }
-      const messages =
-        diagnostics &&
-        typeof diagnostics === 'object' &&
-        'messages' in diagnostics &&
-        Array.isArray(diagnostics.messages)
+      const rawMessages =
+        diagnostics && typeof diagnostics === 'object' && 'messages' in diagnostics
           ? diagnostics.messages
-              .filter((message) => typeof message === 'string')
-              .map((message) => message.slice(0, 2_048))
-              .slice(0, 20)
+          : undefined;
+      const messages = Array.isArray(rawMessages)
+        ? rawMessages
+            .filter((message): message is string => typeof message === 'string')
+            .map((message) => message.slice(0, 2_048))
+            .slice(0, 20)
+        : typeof rawMessages === 'string' && rawMessages.trim().length > 0
+          ? [rawMessages.slice(0, 2_048)]
           : [text.slice(0, 4_096)];
       const data = { status: response.status, messages };
       if (response.status === 429)
@@ -279,8 +307,16 @@ export class PowerService {
           ...data,
           retryAfter: response.headers.get('retry-after') ?? '2',
         });
-      if (response.status === 422 || response.status === 400)
-        throw powerError('upstream_rejected', 'NASA POWER rejected the request.', data);
+      if (response.status === 422 || response.status === 400) {
+        const recoveryHint = dataContext
+          ? upstreamSizeRejectionRecovery(dataContext, response.status, messages)
+          : undefined;
+        throw powerError(
+          'upstream_rejected',
+          'NASA POWER rejected the request.',
+          recoveryHint ? { ...data, recovery: { hint: recoveryHint } } : data,
+        );
+      }
       const code =
         response.status === 401
           ? JsonRpcErrorCode.Unauthorized
@@ -318,6 +354,7 @@ export class PowerService {
     ctx: Context,
     budget: PowerCallBudget,
     ttl: number,
+    dataContext?: UpstreamDataContext,
   ): Promise<{ value: T; fetchedAt: string; cacheHit: boolean; headers: SourceHeaders }> {
     this.remaining(budget);
     const key = url.toString();
@@ -329,6 +366,18 @@ export class PowerService {
         cacheHit: true,
         headers: hit.headers,
       };
+    const surface: DatasetLimitSurface =
+      url.pathname === '/api/system/manager/parameters' || url.pathname.endsWith('/configuration')
+        ? 'reference'
+        : url.pathname.startsWith('/api/application/indicators/')
+          ? 'design_conditions'
+          : budget.comparison
+            ? 'comparison'
+            : dataContext?.kind === 'region'
+              ? 'region'
+              : dataContext?.temporalResolution === 'climatology'
+                ? 'climatology'
+                : 'point';
     const maxRetries = 1;
     /** The last transient failure withRetry judged, which a retry-exhausted wrapper carries as its cause. */
     let failure: unknown;
@@ -377,11 +426,11 @@ export class PowerService {
                   { cause: error },
                 );
               }
-              const { text, bytes } = await this.body(response, attemptSignal, budget);
+              const { text, bytes } = await this.body(response, attemptSignal, budget, surface);
               let value: T;
               try {
                 this.remaining(budget);
-                value = this.decode(response, text, schema);
+                value = this.decode(response, text, schema, dataContext);
                 this.remaining(budget);
               } catch (error) {
                 /** A failed attempt's body is discarded, so the call no longer holds it. */
@@ -414,16 +463,6 @@ export class PowerService {
         },
       );
     } catch (error) {
-      if (
-        error instanceof McpError &&
-        error.data?.reason === 'dataset_limit' &&
-        (url.pathname === '/api/system/manager/parameters' ||
-          url.pathname.endsWith('/configuration'))
-      )
-        throw powerError('dataset_limit', error.message, {
-          ...error.data,
-          recovery: { hint: REFERENCE_LIMIT_RECOVERY },
-        });
       if (error instanceof McpError && error.data?.reason === 'pacer_shed')
         throw powerError('request_queue_full', 'NASA POWER request scheduling capacity is full.', {
           retryAfter: error.data.retryAfter,
@@ -767,7 +806,16 @@ export class PowerService {
     const request = this.normalizePointRequest(input);
     const { codes, dictionary } = await this.prepare(request, ctx, budget);
     const url = this.url(request, codes);
-    const result = await this.load(url, PointPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs);
+    const result = await this.load(url, PointPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs, {
+      kind: 'point',
+      temporalResolution: request.temporalResolution,
+      effectiveParameterCount: codes.length,
+    });
+    const surface: DatasetLimitSurface = budget.comparison
+      ? 'comparison'
+      : request.temporalResolution === 'climatology'
+        ? 'climatology'
+        : 'point';
     const dataset = normalizePoint(
       result.value,
       request,
@@ -778,6 +826,7 @@ export class PowerService {
         effectiveParameters: codes,
       },
       dictionary,
+      surface,
     );
     this.remaining(budget);
     return dataset;
@@ -804,7 +853,11 @@ export class PowerService {
     const request = this.normalizeRegionRequest(input);
     const { codes, dictionary } = await this.prepare(request, ctx, budget);
     const url = this.url(request, codes);
-    const result = await this.load(url, RegionPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs);
+    const result = await this.load(url, RegionPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs, {
+      kind: 'region',
+      temporalResolution: request.temporalResolution,
+      effectiveParameterCount: codes.length,
+    });
     const dataset = normalizeRegion(
       result.value,
       request,

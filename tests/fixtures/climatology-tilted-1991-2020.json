@@ -1,0 +1,171 @@
+{
+  "type": "Feature",
+  "geometry": { "type": "Point", "coordinates": [-100.0, 40.0, 723.71] },
+  "properties": {
+    "parameter": {
+      "SI_TILTED_AVG_HORIZONTAL": {
+        "JAN": 2.3832,
+        "FEB": 3.1618,
+        "MAR": 4.3507,
+        "APR": 5.4202,
+        "MAY": 6.1334,
+        "JUN": 7.0332,
+        "JUL": 6.9384,
+        "AUG": 5.9789,
+        "SEP": 4.8998,
+        "OCT": 3.595,
+        "NOV": 2.6011,
+        "DEC": 2.0189,
+        "ANN": 4.543
+      },
+      "SI_TILTED_AVG_LATITUDE": {
+        "JAN": 3.9674,
+        "FEB": 4.4544,
+        "MAR": 5.2313,
+        "APR": 5.5891,
+        "MAY": 5.6686,
+        "JUN": 6.1927,
+        "JUL": 6.2808,
+        "AUG": 5.947,
+        "SEP": 5.681,
+        "OCT": 5.0218,
+        "NOV": 4.2931,
+        "DEC": 3.582,
+        "ANN": 5.159
+      },
+      "SI_TILTED_AVG_LAT_MINUS15": {
+        "JAN": 3.5266,
+        "FEB": 4.1419,
+        "MAR": 5.1204,
+        "APR": 5.7686,
+        "MAY": 6.0938,
+        "JUN": 6.7891,
+        "JUL": 6.8153,
+        "AUG": 6.229,
+        "SEP": 5.647,
+        "OCT": 4.7064,
+        "NOV": 3.8374,
+        "DEC": 3.1363,
+        "ANN": 5.1509
+      },
+      "SI_TILTED_AVG_LAT_PLUS15": {
+        "JAN": 4.1974,
+        "FEB": 4.542,
+        "MAR": 5.0755,
+        "APR": 5.1365,
+        "MAY": 5.003,
+        "JUN": 5.3333,
+        "JUL": 5.4518,
+        "AUG": 5.3662,
+        "SEP": 5.4082,
+        "OCT": 5.0558,
+        "NOV": 4.5067,
+        "DEC": 3.8311,
+        "ANN": 4.909
+      },
+      "SI_TILTED_AVG_OPTIMAL": {
+        "JAN": 4.2276,
+        "FEB": 4.5437,
+        "MAR": 5.2322,
+        "APR": 5.7713,
+        "MAY": 6.2244,
+        "JUN": 7.0656,
+        "JUL": 7.0123,
+        "AUG": 6.2542,
+        "SEP": 5.7048,
+        "OCT": 5.0767,
+        "NOV": 4.5211,
+        "DEC": 3.8789,
+        "ANN": 5.1878
+      },
+      "SI_TILTED_AVG_OPTIMAL_ANG": {
+        "JAN": 63.0,
+        "FEB": 53.5,
+        "MAR": 39.0,
+        "APR": 23.5,
+        "MAY": 11.5,
+        "JUN": 6.5,
+        "JUL": 9.5,
+        "AUG": 19.5,
+        "SEP": 34.5,
+        "OCT": 50.0,
+        "NOV": 60.5,
+        "DEC": 65.5,
+        "ANN": 33.5
+      },
+      "SI_TILTED_AVG_OPTIMAL_ANG_ORT": {
+        "JAN": "S",
+        "FEB": "S",
+        "MAR": "S",
+        "APR": "S",
+        "MAY": "S",
+        "JUN": "S",
+        "JUL": "S",
+        "AUG": "S",
+        "SEP": "S",
+        "OCT": "S",
+        "NOV": "S",
+        "DEC": "S",
+        "ANN": "S"
+      },
+      "SI_TILTED_AVG_VERTICAL": {
+        "JAN": 3.8664,
+        "FEB": 3.8851,
+        "MAR": 3.7942,
+        "APR": 3.2573,
+        "MAY": 2.7905,
+        "JUN": 2.7053,
+        "JUL": 2.82,
+        "AUG": 3.1666,
+        "SEP": 3.7514,
+        "OCT": 4.0889,
+        "NOV": 4.0303,
+        "DEC": 3.5909,
+        "ANN": 3.479
+      }
+    }
+  },
+  "header": {
+    "title": "NASA/POWER Source Native Resolution Climatology Climatologies",
+    "api": { "version": "v2.10.2", "name": "POWER Climatology API" },
+    "sources": ["SYN1DEG", "POWER"],
+    "fill_value": -999.0,
+    "time_standard": "UTC",
+    "range": "30-year Meteorological and Solar Monthly & Annual Climatologies (January 1991 - December 2020)"
+  },
+  "messages": [
+    "The requested parameters are computed for a custom climatological period (January 1991 - December 2020)"
+  ],
+  "parameters": {
+    "SI_TILTED_AVG_HORIZONTAL": {
+      "units": "kW-hr/m^2/day",
+      "longname": "Solar Irradiance for Equator Facing Horizontal Surface"
+    },
+    "SI_TILTED_AVG_LATITUDE": {
+      "units": "kW-hr/m^2/day",
+      "longname": "Solar Irradiance for Equator Facing Latitude Tilt"
+    },
+    "SI_TILTED_AVG_LAT_MINUS15": {
+      "units": "kW-hr/m^2/day",
+      "longname": "Solar Irradiance for Equator Facing Latitude Minus 15 Tilt"
+    },
+    "SI_TILTED_AVG_LAT_PLUS15": {
+      "units": "kW-hr/m^2/day",
+      "longname": "Solar Irradiance for Equator Facing Latitude Plus 15 Tilt"
+    },
+    "SI_TILTED_AVG_OPTIMAL": { "units": "kW-hr/m^2/day", "longname": "Solar Irradiance Optimal" },
+    "SI_TILTED_AVG_OPTIMAL_ANG": {
+      "units": "Degrees",
+      "longname": "Solar Irradiance Optimal Angle"
+    },
+    "SI_TILTED_AVG_OPTIMAL_ANG_ORT": {
+      "units": "N/S Orientation",
+      "longname": "Solar Irradiance Tilted Surface Orientation"
+    },
+    "SI_TILTED_AVG_VERTICAL": {
+      "units": "kW-hr/m^2/day",
+      "longname": "Solar Irradiance for Equator Facing Vertical Surface"
+    }
+  },
+  "times": { "data": 12.297, "process": 2.17 }
+}

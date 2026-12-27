@@ -3,6 +3,7 @@ import { tool } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatFaithfully } from '@/services/canvas/format.js';
 import {
+  DESIGN_CONDITIONS_LIMIT_RECOVERY,
   DesignConditionsRequestSchema,
   DesignConditionsSchema,
   getPowerService,
@@ -47,6 +48,13 @@ export const getDesignConditionsTool = tool('nasa_power_get_design_conditions', 
       recovery: RECOVERIES.request_queue_full,
       thrownBy: 'service',
       retryable: true,
+    },
+    {
+      reason: 'dataset_limit',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Indicators response exceeds the bounded source body limit',
+      recovery: DESIGN_CONDITIONS_LIMIT_RECOVERY,
+      thrownBy: 'service',
     },
   ],
   handler(input, ctx) {

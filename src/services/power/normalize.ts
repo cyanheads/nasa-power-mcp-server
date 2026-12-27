@@ -1,11 +1,12 @@
 /** @fileoverview Lossless scientific payload validation and normalization. @module services/power/normalize */
 import { z } from '@cyanheads/mcp-ts-core';
 import { POWER_LIMITS } from '../../config/server-config.js';
-import { powerError, shapeError } from './errors.js';
-import { aliasMembership, presetParameters } from './presets.js';
+import { type DatasetLimitSurface, datasetLimitError, shapeError } from './errors.js';
+import { aliasMembership, type Preset, presetParameters } from './presets.js';
 import { summarizeCells, summarizeRows } from './summarize.js';
 import {
   type AccessMetadata,
+  type CompareRequest,
   isDate,
   JsonValueSchema,
   type ObservationRow,
@@ -17,6 +18,7 @@ import {
   type RegionalDataset,
   type RegionRequest,
   type Resolution,
+  type Selection,
 } from './types.js';
 
 const jsonFields = z.record(z.string(), JsonValueSchema);
@@ -63,13 +65,32 @@ export const RegionPayloadSchema = z
   .catchall(JsonValueSchema);
 export type PointPayload = z.infer<typeof PointPayloadSchema>;
 export type RegionPayload = z.infer<typeof RegionPayloadSchema>;
+/** Request fields needed to derive effective requested parameter codes. */
+export type RequestedParametersInput =
+  | PowerRequest
+  | RegionRequest
+  | CompareRequest
+  | {
+      temporalResolution: Resolution;
+      selection:
+        | Selection
+        | {
+            mode: 'preset' | 'parameters';
+            preset?: Preset | undefined;
+            parameters?: string[] | undefined;
+          };
+      siteElevation?: number | undefined;
+      windElevation?: number | undefined;
+    };
 /** Effective requested parameter codes; corrections are included exactly once. */
-export function requestedParameters(request: PowerRequest | RegionRequest): string[] {
+export function requestedParameters(request: RequestedParametersInput): string[] {
   if ('parameter' in request) return [request.parameter];
   const codes =
     request.selection.mode === 'parameters'
-      ? request.selection.parameters
-      : presetParameters(request.selection.preset, request.temporalResolution);
+      ? (request.selection.parameters ?? [])
+      : request.selection.preset
+        ? presetParameters(request.selection.preset, request.temporalResolution)
+        : [];
   return [
     ...new Set([
       ...codes,
@@ -197,11 +218,19 @@ function parameters(
   payload: PointPayload | RegionPayload,
   resolution: Resolution,
   dictionary?: ParameterDictionary,
+  surface: DatasetLimitSurface = 'generic',
 ): ParameterMetadata[] {
   const features = payload.type === 'FeatureCollection' ? payload.features : [payload];
   const codes = new Set(features.flatMap((feature) => Object.keys(feature.properties.parameter)));
   if (codes.size > POWER_LIMITS.columns)
-    throw powerError('dataset_limit', 'NASA returned too many scientific parameter columns.');
+    throw datasetLimitError({
+      message: 'NASA returned too many scientific parameter columns.',
+      limit: 'columns',
+      unit: 'columns',
+      threshold: POWER_LIMITS.columns,
+      measured: codes.size,
+      surface,
+    });
   return [...codes].sort().map((code) => {
     const { units, longname, ...extra } = payload.parameters?.[code] ?? {};
     if (
@@ -232,7 +261,10 @@ function featureRows(
   request: PowerRequest | RegionRequest,
   meta: PowerMetadata,
   params: ParameterMetadata[],
+  surface: DatasetLimitSurface,
   cellId?: string,
+  priorRows = 0,
+  hasMoreFeatures = false,
 ): { rows: ObservationRow[]; missing: MissingProvenance } {
   const [longitude, latitude, elevation] = feature.geometry.coordinates;
   if (
@@ -246,8 +278,18 @@ function featureRows(
     throw shapeError('Invalid source coordinates');
   const series = feature.properties.parameter;
   const keys = [...new Set(Object.values(series).flatMap((values) => Object.keys(values)))];
-  if (keys.length > POWER_LIMITS.rows)
-    throw powerError('dataset_limit', 'Source profile exceeds the observation row limit.');
+  if (priorRows + keys.length > POWER_LIMITS.rows)
+    throw datasetLimitError({
+      message: cellId
+        ? 'Regional dataset exceeds the observation row limit.'
+        : 'Source profile exceeds the observation row limit.',
+      limit: 'rows',
+      unit: 'rows',
+      threshold: POWER_LIMITS.rows,
+      measured: priorRows + keys.length,
+      lowerBound: hasMoreFeatures,
+      surface,
+    });
   const parsed = keys.map((key) => parsePeriod(key, request.temporalResolution, meta.timeStandard));
   parsed.sort(
     (a, b) =>
@@ -317,17 +359,35 @@ function omissions(
   };
 }
 /** Enforce exact serialized UTF-8 row and count bounds before presentation. */
-export function assertDatasetBounds(rows: ObservationRow[]): number {
+export function assertDatasetBounds(
+  rows: ObservationRow[],
+  surface: DatasetLimitSurface = 'generic',
+): number {
   if (rows.length > POWER_LIMITS.rows)
-    throw powerError('dataset_limit', 'Dataset exceeds the observation row limit.');
+    throw datasetLimitError({
+      message: 'Dataset exceeds the observation row limit.',
+      limit: 'rows',
+      unit: 'rows',
+      threshold: POWER_LIMITS.rows,
+      measured: rows.length,
+      surface,
+    });
   let bytes = 2;
   const encoder = new TextEncoder();
-  for (const row of rows) {
-    bytes += encoder.encode(JSON.stringify(row)).byteLength + 1;
+  for (let index = 0; index < rows.length; index++) {
+    bytes += encoder.encode(JSON.stringify(rows[index])).byteLength + (index > 0 ? 1 : 0);
     if (bytes > POWER_LIMITS.rowBytes)
-      throw powerError('dataset_limit', 'Dataset exceeds the normalized row byte limit.');
+      throw datasetLimitError({
+        message: 'Dataset exceeds the normalized row byte limit.',
+        limit: 'rowBytes',
+        unit: 'bytes',
+        threshold: POWER_LIMITS.rowBytes,
+        measured: bytes,
+        lowerBound: index < rows.length - 1,
+        surface,
+      });
   }
-  return rows.length ? bytes - 1 : bytes;
+  return bytes;
 }
 /** Normalize one validated point without network or clock access. */
 export function normalizePoint(
@@ -335,11 +395,14 @@ export function normalizePoint(
   request: PowerRequest,
   access: AccessMetadata,
   dictionary?: ParameterDictionary,
+  surface: DatasetLimitSurface = request.temporalResolution === 'climatology'
+    ? 'climatology'
+    : 'point',
 ): PowerDataset {
   const meta = metadata(payload, request, access);
-  const params = parameters(payload, request.temporalResolution, dictionary);
-  const { rows, missing } = featureRows(payload, request, meta, params);
-  assertDatasetBounds(rows);
+  const params = parameters(payload, request.temporalResolution, dictionary, surface);
+  const { rows, missing } = featureRows(payload, request, meta, params, surface);
+  assertDatasetBounds(rows, surface);
   const first = rows[0];
   if (first)
     meta.returnedCoordinates = {
@@ -369,15 +432,23 @@ export function normalizeRegion(
   dictionary?: ParameterDictionary,
 ): RegionalDataset {
   const meta = metadata(payload, request, access);
-  const params = parameters(payload, request.temporalResolution, dictionary);
+  const params = parameters(payload, request.temporalResolution, dictionary, 'region');
   const rows: ObservationRow[] = [];
   for (const [index, feature] of payload.features.entries()) {
-    const next = featureRows(feature, request, meta, params, `cell_${index + 1}`).rows;
-    if (rows.length + next.length > POWER_LIMITS.rows)
-      throw powerError('dataset_limit', 'Regional dataset exceeds the observation row limit.');
-    rows.push(...next);
+    const hasMore = index < payload.features.length - 1;
+    const next = featureRows(
+      feature,
+      request,
+      meta,
+      params,
+      'region',
+      `cell_${index + 1}`,
+      rows.length,
+      hasMore,
+    ).rows;
+    for (const row of next) rows.push(row);
   }
-  assertDatasetBounds(rows);
+  assertDatasetBounds(rows, 'region');
   return {
     request,
     metadata: meta,

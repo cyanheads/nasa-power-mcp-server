@@ -128,7 +128,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
           earliestDate: '1984-01-01',
           resolutions: allResolutions,
           description:
-            'Solar source coverage begins in 1984. Earlier mixed requests can omit solar while returning meteorology; solar-only requests can fail.',
+            'Core SRB solar coverage begins in 1984; CERES SYN1deg-only parameters (such as DNI, direct horizontal, UV, aerosol optical depth, tilted/tracker groups, and hour-of-day solar codes) begin in 2001. Earlier mixed requests can omit solar while returning meteorology; solar-only requests can fail, and custom climatology windows starting before a parameter begins reflect shorter coverage.',
         },
         {
           code: 'hourly',
@@ -144,6 +144,30 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
           resolutions: [],
           description:
             'nasa_power_get_design_conditions covers whole calendar years from 2001 to the end year the Indicators configuration reports, over a period of at least 5 years; omitted years request that full coverage, and a refused window states the range in force.',
+        },
+        {
+          code: 'imerg',
+          earliestDate: '1998-01-01',
+          resolutions: ['daily', 'monthly', 'climatology'],
+          description:
+            'IMERG precipitation parameters (IMERG_PRECTOT, IMERG_PRECTOT_COUNT, IMERG_PRECLIQUID_PROB) begin on 1998-01-01 and are served only in UTC; requesting them under LST returns fill values.',
+        },
+        {
+          code: 'tempo',
+          earliestDate: '2023-08-02',
+          resolutions: ['hourly'],
+          description:
+            'TEMPO air-quality and trace-gas parameters begin on 2023-08-02, are served only at hourly resolution in UTC, and return observations only over North America during daylight hours.',
+        },
+        {
+          code: 'grid_cells',
+          description:
+            'Native source grids differ by family: meteorology uses 0.5° latitude × 0.625° longitude cells and solar uses 1° × 1° cells.',
+        },
+        {
+          code: 'request_size',
+          description:
+            'NASA POWER enforces upstream request-size limits: daily regional requests cover up to 366 days per call, and hourly point requests cover up to about 300,000 values (parameters × hours).',
         },
       );
       guidance.push(
@@ -217,7 +241,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
         'Use nasa_power_dataframe_describe and nasa_power_dataframe_query with the exact returned canvas_id. Tokens expire and cannot cross processes.',
         'Oversized comparison summaries have summaryDatasets handles; query in summaryIndex order and group location summaries by locationId. SQL NULL units restore an omitted source unit.',
         'Oversized region, time-series and climatology summaries have a summaryDataset handle and exact summaryCount; query in summaryIndex order to restore every summary.',
-        'npm and Docker installs stage larger tables in DuckDB by default; the portable MCPB supports inline data only. Without a native provider, an oversized result is refused with canvas_required listing calls that each fit inline; send those calls.',
+        'npm and Docker installs stage larger tables in DuckDB by default; the portable MCPB supports inline data only. Without a native provider, an oversized result is refused with canvas_required listing calls (or a factored splitPlan with compactSplit: true) that each fit inline; send those calls.',
       );
       if (getServerConfig().dataframeDropEnabled)
         guidance.push(

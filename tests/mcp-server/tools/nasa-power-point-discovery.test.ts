@@ -75,9 +75,16 @@ function failure(result: Awaited<ReturnType<typeof runToolContract>>, reason: st
 describe('point tool consumption contracts', () => {
   it('explains point-only custom climatology years and categorical exclusions on both surfaces', async () => {
     const coverage = await runToolContract(listReferenceTool, { topic: 'coverage' });
-    const coverageGuidance = (coverage.structuredContent as { guidance: string[] }).guidance.join(
-      ' ',
-    );
+    const coverageData = coverage.structuredContent as {
+      entries: Array<{
+        code: string;
+        earliestDate?: string;
+        resolutions?: string[];
+        description: string;
+      }>;
+      guidance: string[];
+    };
+    const coverageGuidance = coverageData.guidance.join(' ');
     expect(coverageGuidance).toContain('Regional climatology accepts no year fields');
     expect(markdownText(text(coverage))).toContain('Regional climatology accepts no year fields');
     /** Window ends move with the date and the product configuration, so none is written as a year. */
@@ -87,6 +94,37 @@ describe('point tool consumption contracts', () => {
     expect(markdownText(text(coverage))).toContain(ends);
     expect(coverageGuidance).toContain('span at least two calendar years');
     expect(coverageGuidance).not.toMatch(/\b(?:19|20)\d{2}\b/);
+
+    /** Coverage entries document 2001 SYN1deg solar (#59), IMERG/TEMPO starts, grid cells and request sizes (#63). */
+    const byCode = new Map(coverageData.entries.map((entry) => [entry.code, entry]));
+    expect(byCode.get('solar')).toMatchObject({
+      earliestDate: '1984-01-01',
+      resolutions: ['hourly', 'daily', 'monthly', 'climatology'],
+      description: expect.stringMatching(/2001.*SYN1deg|SYN1deg.*2001/s),
+    });
+    expect(byCode.get('imerg')).toMatchObject({
+      earliestDate: '1998-01-01',
+      resolutions: ['daily', 'monthly', 'climatology'],
+      description: expect.stringContaining('UTC'),
+    });
+    expect(byCode.get('tempo')).toMatchObject({
+      earliestDate: '2023-08-02',
+      resolutions: ['hourly'],
+      description: expect.stringMatching(/UTC.*North America.*daylight/s),
+    });
+    const gridCells = byCode.get('grid_cells');
+    expect(gridCells).toBeDefined();
+    expect(gridCells).not.toHaveProperty('earliestDate');
+    expect(gridCells?.description).toMatch(/0\.5°.*0\.625°.*1° × 1°/s);
+    const requestSize = byCode.get('request_size');
+    expect(requestSize).toBeDefined();
+    expect(requestSize).not.toHaveProperty('earliestDate');
+    expect(requestSize?.description).toMatch(/366.*300,000/s);
+    const renderedCoverage = markdownText(text(coverage));
+    for (const code of ['solar', 'imerg', 'tempo', 'grid_cells', 'request_size']) {
+      expect(renderedCoverage).toContain(code);
+      expect(renderedCoverage).toContain(byCode.get(code)!.description);
+    }
     const missing = await runToolContract(listReferenceTool, { topic: 'missing_data' });
     expect((missing.structuredContent as { guidance: string[] }).guidance.join(' ')).toContain(
       'categorical',
@@ -995,7 +1033,499 @@ describe('point tool consumption contracts', () => {
       total: 0,
       notice: expect.stringContaining('No parameters matched'),
     });
+    const notice = (result.structuredContent as { notice: string }).notice;
+    for (const term of ['precipitation', 'irradiance', 'dew point', 'cloud', 'wind']) {
+      expect(notice).toContain(term);
+      expect(text(result)).toContain(term);
+    }
     expect(text(result)).toContain('No parameters matched');
+  });
+
+  describe('search_parameters everyday-term aliases (#61)', () => {
+    beforeEach(async () => {
+      entries = JSON.parse(
+        await readFile(new URL('../../fixtures/dictionary-ag-daily.json', import.meta.url), 'utf8'),
+      );
+    });
+
+    it('characterization: preserves direct results, totals, and notices on working queries', async () => {
+      const checkDirect = async (filter: string, expectedCodes: string[], hasNotice: boolean) => {
+        const res = await settle(
+          runToolContract(searchParametersTool, {
+            community: 'AG',
+            temporalResolution: 'daily',
+            filter,
+          }),
+        );
+        expect(res.isError, filter).not.toBe(true);
+        const sc = res.structuredContent as {
+          total: number;
+          entries: { code: string }[];
+          notice?: string;
+        };
+        expect(sc.total, filter).toBe(expectedCodes.length);
+        expect(
+          sc.entries.map((e) => e.code),
+          filter,
+        ).toEqual(expectedCodes);
+        if (hasNotice) expect(sc.notice, filter).toEqual(expect.any(String));
+        else expect(sc.notice, filter).toBeUndefined();
+      };
+
+      await checkDirect(
+        'precipitation',
+        [
+          'IMERG_PRECLIQUID_PROB',
+          'IMERG_PRECTOT',
+          'IMERG_PRECTOT_COUNT',
+          'PRECSNO',
+          'PRECSNOLAND',
+          'PRECTOTCORR',
+        ],
+        true,
+      );
+      await checkDirect('dew point', ['FROST_DAYS', 'T2MDEW'], false);
+      await checkDirect(
+        'GHI',
+        [
+          'ALLSKY_SFC_SW_DWN',
+          'CLRSKY_SFC_SW_DWN',
+          'ORIGINAL_ALLSKY_SFC_SW_DWN',
+          'ORIGINAL_CLRSKY_SFC_SW_DWN',
+        ],
+        false,
+      );
+      await checkDirect(
+        'wind speed 10m',
+        ['U10M', 'V10M', 'WS10M', 'WS10M_MAX', 'WS10M_MIN', 'WS10M_RANGE'],
+        false,
+      );
+      await checkDirect('PRECTOT', ['IMERG_PRECTOT', 'IMERG_PRECTOT_COUNT', 'PRECTOTCORR'], true);
+      await checkDirect(
+        'T2M',
+        ['T2M', 'T2M_MAX', 'T2M_MIN', 'T2M_RANGE', 'T2MDEW', 'T2MWET'],
+        false,
+      );
+    });
+
+    it.each([
+      ['rain', ['PRECTOTCORR'], 'rain', 'PRECTOTCORR', true],
+      ['rainfall', ['PRECTOTCORR'], 'rainfall', 'PRECTOTCORR', true],
+      ['snowfall', ['PRECSNO'], 'snowfall', 'PRECSNO', false],
+      ['dewpoint', ['T2MDEW'], 'dewpoint', 'T2MDEW', false],
+      ['cloud cover', ['CLOUD_AMT'], 'cloud cover', 'CLOUD_AMT', false],
+      ['cloud-cover', ['CLOUD_AMT'], 'cloud cover', 'CLOUD_AMT', false],
+      ['DHI', ['ALLSKY_SFC_SW_DIFF'], 'DHI', 'ALLSKY_SFC_SW_DIFF', false],
+      ['dhi!', ['ALLSKY_SFC_SW_DIFF'], 'DHI', 'ALLSKY_SFC_SW_DIFF', false],
+    ] as const)(
+      'resolves everyday alias %s to %j with enrichment notice on both surfaces',
+      async (filter, expectedCodes, matchedTerm, targetCode, expectsSnowCaveat) => {
+        const res = await settle(
+          runToolContract(searchParametersTool, {
+            community: 'AG',
+            temporalResolution: 'daily',
+            filter,
+          }),
+        );
+        expect(res.isError).not.toBe(true);
+        const sc = res.structuredContent as {
+          total: number;
+          entries: { code: string }[];
+          notice?: string;
+        };
+        expect(sc.total).toBe(expectedCodes.length);
+        expect(sc.entries.map((e) => e.code)).toEqual(expectedCodes);
+        expect(sc.notice).toContain(matchedTerm);
+        expect(sc.notice).toContain(targetCode);
+        if (expectsSnowCaveat) {
+          expect(sc.notice).toMatch(/total precipitation.*snow/is);
+          expect(sc.entries.map((e) => e.code)).not.toContain('PRECSNO');
+        }
+        expect(text(res)).toContain(sc.notice!);
+      },
+    );
+
+    it('merges solar radiation and insolation aliases with direct matches, deduplicates, and surfaces page-1 notices when sorted past page 1', async () => {
+      for (const filter of ['solar radiation', 'solar-radiation']) {
+        const res = await settle(
+          runToolContract(searchParametersTool, {
+            community: 'AG',
+            temporalResolution: 'daily',
+            filter,
+          }),
+        );
+        const sc = res.structuredContent as {
+          total: number;
+          entries: { code: string }[];
+          notice?: string;
+        };
+        expect(sc.total).toBe(7);
+        expect(sc.entries.map((e) => e.code)).toEqual([
+          'ALLSKY_SFC_PAR_DIFF',
+          'ALLSKY_SFC_PAR_DIRH',
+          'ALLSKY_SFC_SW_DWN',
+          'CLRSKY_SFC_PAR_DIFF',
+          'CLRSKY_SFC_PAR_DIRH',
+          'TOA_SW_DNI',
+          'TOA_SW_DWN',
+        ]);
+        expect(sc.notice).toContain('solar radiation');
+        expect(sc.notice).toContain('ALLSKY_SFC_SW_DWN');
+        expect(text(res)).toContain(sc.notice!);
+      }
+
+      const insol = await settle(
+        runToolContract(searchParametersTool, {
+          community: 'AG',
+          temporalResolution: 'daily',
+          filter: 'insolation',
+        }),
+      );
+      const insolSc = insol.structuredContent as {
+        total: number;
+        entries: { code: string }[];
+        notice?: string;
+      };
+      expect(insolSc.total).toBe(6);
+      expect(insolSc.entries.map((e) => e.code)).toEqual([
+        'ALLSKY_KT',
+        'ALLSKY_NKT',
+        'ALLSKY_SFC_SW_DWN',
+        'CLRSKY_KT',
+        'CLRSKY_NKT',
+        'MIDDAY_INSOL',
+      ]);
+      expect(insolSc.notice).toContain('insolation');
+      expect(insolSc.notice).toContain('ALLSKY_SFC_SW_DWN');
+      expect(text(insol)).toContain(insolSc.notice!);
+
+      /** Page 1 carries the alias notice even when ALLSKY_SFC_SW_DWN sorts onto a later page. */
+      const page1 = await settle(
+        runToolContract(searchParametersTool, {
+          community: 'AG',
+          temporalResolution: 'daily',
+          filter: 'solar radiation',
+          offset: 0,
+          limit: 1,
+        }),
+      );
+      const page1Sc = page1.structuredContent as {
+        total: number;
+        hasMore: boolean;
+        entries: { code: string }[];
+        notice?: string;
+      };
+      expect(page1Sc.total).toBe(7);
+      expect(page1Sc.hasMore).toBe(true);
+      expect(page1Sc.entries.map((e) => e.code)).toEqual(['ALLSKY_SFC_PAR_DIFF']);
+      expect(page1Sc.notice).toContain('ALLSKY_SFC_SW_DWN');
+      expect(text(page1)).toContain(page1Sc.notice!);
+
+      /** Offset past end preserves total, returns empty entries, and still reports alias notice. */
+      const pastEnd = await settle(
+        runToolContract(searchParametersTool, {
+          community: 'AG',
+          temporalResolution: 'daily',
+          filter: 'rain',
+          offset: 5,
+          limit: 10,
+        }),
+      );
+      expect(pastEnd.structuredContent).toMatchObject({
+        total: 1,
+        hasMore: false,
+        entries: [],
+        notice: expect.stringContaining('PRECTOTCORR'),
+      });
+    });
+
+    it('matches combinations only when remaining tokens match the target entry and rejects substring traps', async () => {
+      const checkCombos = async (filter: string, expectedCodes: string[], expectAlias: boolean) => {
+        const res = await settle(
+          runToolContract(searchParametersTool, {
+            community: 'AG',
+            temporalResolution: 'daily',
+            filter,
+          }),
+        );
+        const sc = res.structuredContent as {
+          total: number;
+          entries: { code: string }[];
+          notice?: string;
+        };
+        expect(
+          sc.entries.map((e) => e.code),
+          filter,
+        ).toEqual(expectedCodes);
+        if (expectAlias) expect(sc.notice, filter).toMatch(/Matched everyday term/);
+        else expect(sc.notice ?? '', filter).not.toMatch(/Matched everyday term/);
+      };
+
+      await checkCombos('rain total', ['PRECTOTCORR'], true);
+      await checkCombos('dewpoint 2m', ['T2MDEW'], true);
+      await checkCombos('DHI horizontal', ['ALLSKY_SFC_SW_DIFF'], true);
+      await checkCombos(
+        'all sky solar radiation',
+        [
+          'ALLSKY_SFC_PAR_DIFF',
+          'ALLSKY_SFC_PAR_DIRH',
+          'ALLSKY_SFC_SW_DWN',
+          'CLRSKY_SFC_PAR_DIFF',
+          'CLRSKY_SFC_PAR_DIRH',
+        ],
+        true,
+      );
+
+      /** Remaining tokens missing from target or substring traps do not trigger aliases. */
+      await checkCombos('rain hourly', [], false);
+      await checkCombos('rain daily', [], false);
+      await checkCombos('rain snow', [], false);
+      await checkCombos('solar radiation tilted', [], false);
+      await checkCombos(
+        'clear sky solar radiation',
+        ['CLRSKY_SFC_PAR_DIFF', 'CLRSKY_SFC_PAR_DIRH'],
+        false,
+      );
+      await checkCombos('cover', ['FRSEAICE', 'FRSNO', 'T2MWET'], false);
+      await checkCombos('drain', [], false);
+      await checkCombos('terrain', [], false);
+      await checkCombos('brain', [], false);
+      await checkCombos('groundcover', [], false);
+    });
+
+    it('treats duplicate alias tokens and co-occurring same-code synonyms as idempotent while still checking extra tokens', async () => {
+      const checkAlias = async (
+        filter: string,
+        expectedCodes: string[],
+        expectedTarget: string | undefined,
+      ) => {
+        const res = await settle(
+          runToolContract(searchParametersTool, {
+            community: 'AG',
+            temporalResolution: 'daily',
+            filter,
+          }),
+        );
+        expect(res.isError, filter).not.toBe(true);
+        const sc = res.structuredContent as {
+          total: number;
+          entries: { code: string }[];
+          notice?: string;
+        };
+        expect(sc.total, filter).toBe(expectedCodes.length);
+        expect(
+          sc.entries.map((e) => e.code),
+          filter,
+        ).toEqual(expectedCodes);
+        if (expectedTarget) {
+          expect(sc.notice, filter).toMatch(/Matched everyday term/);
+          expect(sc.notice, filter).toContain(expectedTarget);
+          expect(text(res), filter).toContain(sc.notice!);
+        } else {
+          expect(sc.notice ?? '', filter).not.toMatch(/Matched everyday term/);
+        }
+      };
+
+      /** Single-word and multi-word alias repeats. */
+      await checkAlias('rain rain', ['PRECTOTCORR'], 'PRECTOTCORR');
+      await checkAlias('rainfall rainfall', ['PRECTOTCORR'], 'PRECTOTCORR');
+      await checkAlias('snowfall snowfall', ['PRECSNO'], 'PRECSNO');
+      await checkAlias('dewpoint dewpoint', ['T2MDEW'], 'T2MDEW');
+      await checkAlias('DHI DHI', ['ALLSKY_SFC_SW_DIFF'], 'ALLSKY_SFC_SW_DIFF');
+      await checkAlias('cloud cover cloud cover', ['CLOUD_AMT'], 'CLOUD_AMT');
+      await checkAlias(
+        'solar radiation solar radiation',
+        [
+          'ALLSKY_SFC_PAR_DIFF',
+          'ALLSKY_SFC_PAR_DIRH',
+          'ALLSKY_SFC_SW_DWN',
+          'CLRSKY_SFC_PAR_DIFF',
+          'CLRSKY_SFC_PAR_DIRH',
+          'TOA_SW_DNI',
+          'TOA_SW_DWN',
+        ],
+        'ALLSKY_SFC_SW_DWN',
+      );
+      await checkAlias(
+        'insolation insolation',
+        ['ALLSKY_KT', 'ALLSKY_NKT', 'ALLSKY_SFC_SW_DWN', 'CLRSKY_KT', 'CLRSKY_NKT', 'MIDDAY_INSOL'],
+        'ALLSKY_SFC_SW_DWN',
+      );
+
+      /** Co-occurring synonyms targeting the same code (both orders). */
+      await checkAlias('rain rainfall', ['PRECTOTCORR'], 'PRECTOTCORR');
+      await checkAlias('rainfall rain', ['PRECTOTCORR'], 'PRECTOTCORR');
+      await checkAlias('solar radiation insolation', ['ALLSKY_SFC_SW_DWN'], 'ALLSKY_SFC_SW_DWN');
+      await checkAlias('insolation solar radiation', ['ALLSKY_SFC_SW_DWN'], 'ALLSKY_SFC_SW_DWN');
+
+      /** Repeats and co-occurring synonyms combined with valid qualifiers. */
+      await checkAlias('rain rain total', ['PRECTOTCORR'], 'PRECTOTCORR');
+      await checkAlias('rain rainfall total', ['PRECTOTCORR'], 'PRECTOTCORR');
+      await checkAlias(
+        'solar radiation insolation horizontal',
+        ['ALLSKY_SFC_SW_DWN'],
+        'ALLSKY_SFC_SW_DWN',
+      );
+
+      /** Repeats and synonyms still reject non-matching extra tokens and dangling phrase tails. */
+      await checkAlias('rain rain hourly', [], undefined);
+      await checkAlias('rain rainfall hourly', [], undefined);
+      await checkAlias('cloud cover cover', [], undefined);
+      await checkAlias('solar radiation insolation tilted', [], undefined);
+    });
+
+    it('blocks conflicting component qualifiers mentioned in NASA definitions while keeping valid qualifiers and direct hits intact', async () => {
+      const checkQualifier = async (
+        filter: string,
+        expectedCodes: string[],
+        expectedTarget: string | undefined,
+      ) => {
+        const res = await settle(
+          runToolContract(searchParametersTool, {
+            community: 'AG',
+            temporalResolution: 'daily',
+            filter,
+          }),
+        );
+        expect(res.isError, filter).not.toBe(true);
+        const sc = res.structuredContent as {
+          total: number;
+          entries: { code: string }[];
+          notice?: string;
+        };
+        expect(
+          sc.entries.map((e) => e.code),
+          filter,
+        ).toEqual(expectedCodes);
+        if (expectedTarget) {
+          expect(sc.notice, filter).toMatch(/Matched everyday term/);
+          expect(sc.notice, filter).toContain(expectedTarget);
+          expect(text(res), filter).toContain(sc.notice!);
+        } else {
+          expect(sc.notice ?? '', filter).not.toMatch(/Matched everyday term/);
+        }
+      };
+
+      /** ALLSKY_SFC_SW_DWN definition mentions "(direct plus diffuse)" — never inject GHI on diffuse/direct queries. */
+      await checkQualifier(
+        'solar radiation diffuse',
+        ['ALLSKY_SFC_PAR_DIFF', 'CLRSKY_SFC_PAR_DIFF', 'TOA_SW_DNI', 'TOA_SW_DWN'],
+        undefined,
+      );
+      await checkQualifier(
+        'solar radiation direct',
+        [
+          'ALLSKY_SFC_PAR_DIFF',
+          'ALLSKY_SFC_PAR_DIRH',
+          'CLRSKY_SFC_PAR_DIFF',
+          'CLRSKY_SFC_PAR_DIRH',
+          'TOA_SW_DNI',
+          'TOA_SW_DWN',
+        ],
+        undefined,
+      );
+      await checkQualifier(
+        'solar radiation diff',
+        ['ALLSKY_SFC_PAR_DIFF', 'CLRSKY_SFC_PAR_DIFF', 'TOA_SW_DNI', 'TOA_SW_DWN'],
+        undefined,
+      );
+      await checkQualifier(
+        'solar radiation dir',
+        [
+          'ALLSKY_SFC_PAR_DIFF',
+          'ALLSKY_SFC_PAR_DIRH',
+          'CLRSKY_SFC_PAR_DIFF',
+          'CLRSKY_SFC_PAR_DIRH',
+          'TOA_SW_DNI',
+          'TOA_SW_DWN',
+        ],
+        undefined,
+      );
+      await checkQualifier('insolation diffuse', ['MIDDAY_INSOL'], undefined);
+      await checkQualifier('insolation direct', ['MIDDAY_INSOL'], undefined);
+      await checkQualifier('insolation diff', ['MIDDAY_INSOL'], undefined);
+      await checkQualifier('insolation dir', ['MIDDAY_INSOL'], undefined);
+      await checkQualifier('solar radiation insolation diffuse', [], undefined);
+      await checkQualifier(
+        'solar radiation diffuse solar radiation',
+        ['ALLSKY_SFC_PAR_DIFF', 'CLRSKY_SFC_PAR_DIFF', 'TOA_SW_DNI', 'TOA_SW_DWN'],
+        undefined,
+      );
+
+      /** ALLSKY_SFC_SW_DIFF definition mentions "(scattered from original direct path by molecules or particles)". */
+      await checkQualifier('DHI direct', [], undefined);
+      await checkQualifier('DHI dir', [], undefined);
+      await checkQualifier('DHI par', [], undefined);
+      await checkQualifier('DHI original', [], undefined);
+
+      /** CLOUD_AMT definition mentions "period" (contains "od", conflicting with CLOUD_OD). */
+      await checkQualifier('cloud cover od', [], undefined);
+
+      /** Valid qualifiers for each alias remain preserved. */
+      await checkQualifier(
+        'solar radiation horizontal',
+        [
+          'ALLSKY_SFC_PAR_DIFF',
+          'ALLSKY_SFC_PAR_DIRH',
+          'ALLSKY_SFC_SW_DWN',
+          'CLRSKY_SFC_PAR_DIFF',
+          'CLRSKY_SFC_PAR_DIRH',
+          'TOA_SW_DNI',
+          'TOA_SW_DWN',
+        ],
+        'ALLSKY_SFC_SW_DWN',
+      );
+      await checkQualifier(
+        'solar radiation total',
+        ['ALLSKY_SFC_SW_DWN', 'TOA_SW_DNI', 'TOA_SW_DWN'],
+        'ALLSKY_SFC_SW_DWN',
+      );
+      await checkQualifier('solar radiation global', ['ALLSKY_SFC_SW_DWN'], 'ALLSKY_SFC_SW_DWN');
+      await checkQualifier('solar radiation ghi', ['ALLSKY_SFC_SW_DWN'], 'ALLSKY_SFC_SW_DWN');
+      await checkQualifier('DHI diffuse', ['ALLSKY_SFC_SW_DIFF'], 'ALLSKY_SFC_SW_DIFF');
+      await checkQualifier('cloud cover period', ['CLOUD_AMT'], 'CLOUD_AMT');
+    });
+
+    it('skips alias targets absent from the dictionary and composes alias notices with cap, exclusion, and UTC-only notices', async () => {
+      entries = {
+        T2M: { name: 'Temperature at 2 Meters', definition: 'Air temperature.' },
+      };
+      const absent = await settle(
+        runToolContract(searchParametersTool, { temporalResolution: 'daily', filter: 'rain' }),
+      );
+      expect(absent.structuredContent).toMatchObject({
+        total: 0,
+        entries: [],
+        notice: expect.stringContaining('No parameters matched'),
+      });
+
+      /** Compose cap + exclusion (PRECTOT) + everyday alias + UTC-only on one page. */
+      entries = {
+        PRECTOT: { name: 'Precipitation rain legacy', definition: 'Legacy rain alias.' },
+        PRECTOTCORR: {
+          name: 'Precipitation Corrected',
+          definition: 'Total precipitation at the surface.',
+        },
+        IMERG_PRECTOT: {
+          name: 'IMERG rain precipitation',
+          definition: 'IMERG rain estimate.',
+        },
+      };
+      const composed = await settle(
+        runToolContract(searchParametersTool, {
+          community: 'SB',
+          temporalResolution: 'daily',
+          filter: 'rain',
+          limit: 150,
+        }),
+      );
+      const notice = (composed.structuredContent as { notice: string }).notice;
+      expect(notice).toContain('effective entry limit is 100');
+      expect(notice).toContain('Excluded PRECTOT');
+      expect(notice).toContain('Matched everyday term "rain" to PRECTOTCORR');
+      expect(notice).toContain('IMERG_PRECTOT is served only in UTC');
+      expect(text(composed)).toContain(notice);
+    });
   });
 
   it('returns actionable queue admission failures through the discovery contract', async () => {
@@ -1650,6 +2180,9 @@ describe('point tool consumption contracts', () => {
       );
       const utcNotice = (hourlyUtc.structuredContent as { notice: string }).notice;
       expect(utcNotice).toContain('No valid values for NO2_TROP_VCD in this window');
+      expect(utcNotice).toContain('2023-08-02');
+      expect(utcNotice).toContain('North America');
+      expect(utcNotice).toContain('daylight');
       expect(utcNotice).not.toContain('timeStandard');
       expect(text(hourlyUtc)).toContain(utcNotice);
 
@@ -1821,6 +2354,192 @@ describe('point tool consumption contracts', () => {
       expect(text(coverage)).toContain('GEOSIT');
       expect(text(coverage)).toContain('FLASHFLUX');
       expect(text(coverage)).toContain('TEMPO');
+    });
+
+    it('emits climatology partial-coverage notices on captured 1991-2020 and tilted payloads while keeping NASA range intact (#59)', async () => {
+      const partialFixture = JSON.parse(
+        await readFile(
+          new URL('../../fixtures/climatology-partial-coverage-1991-2020.json', import.meta.url),
+          'utf8',
+        ),
+      );
+      entries = {
+        ...dictionary,
+        ALLSKY_SFC_SW_DNI: {},
+        ALLSKY_SFC_SW_DWN: {},
+        ALLSKY_SFC_SW_DIFF: {},
+        T2M: {},
+        IMERG_PRECTOT: {},
+        SI_EF_TILTED_SURFACE: {},
+      };
+      body = partialFixture;
+      const custom1991 = await settle(
+        runToolContract(getClimatologyTool, {
+          latitude: 40,
+          longitude: -100,
+          community: 'RE',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+          selection: {
+            mode: 'parameters',
+            parameters: [
+              'ALLSKY_SFC_SW_DNI',
+              'ALLSKY_SFC_SW_DWN',
+              'ALLSKY_SFC_SW_DIFF',
+              'T2M',
+              'IMERG_PRECTOT',
+            ],
+          },
+        }),
+      );
+      expect(custom1991.isError).not.toBe(true);
+      const sc1991 = custom1991.structuredContent as {
+        metadata: { range?: string };
+        notice?: string;
+      };
+      expect(sc1991.metadata.range).toBe(partialFixture.header.range);
+      expect(sc1991.notice).toContain('ALLSKY_SFC_SW_DNI');
+      expect(sc1991.notice).toContain('2001');
+      expect(sc1991.notice).toContain('IMERG_PRECTOT');
+      expect(sc1991.notice).toContain('1998');
+      expect(sc1991.notice).not.toContain('ALLSKY_SFC_SW_DWN');
+      expect(sc1991.notice).not.toContain('T2M');
+      expect(text(custom1991)).toContain(sc1991.notice!);
+
+      /** Same payload under 2001-2020 or default climatology emits no partial-coverage notice. */
+      const custom2001 = await settle(
+        runToolContract(getClimatologyTool, {
+          latitude: 40,
+          longitude: -100,
+          community: 'RE',
+          timeStandard: 'UTC',
+          startYear: 2001,
+          endYear: 2020,
+          selection: {
+            mode: 'parameters',
+            parameters: [
+              'ALLSKY_SFC_SW_DNI',
+              'ALLSKY_SFC_SW_DWN',
+              'ALLSKY_SFC_SW_DIFF',
+              'T2M',
+              'IMERG_PRECTOT',
+            ],
+          },
+        }),
+      );
+      expect(custom2001.structuredContent).not.toHaveProperty('notice');
+
+      const defaultClim = await settle(
+        runToolContract(getClimatologyTool, {
+          latitude: 40,
+          longitude: -100,
+          community: 'RE',
+          timeStandard: 'UTC',
+          selection: {
+            mode: 'parameters',
+            parameters: ['ALLSKY_SFC_SW_DNI', 'IMERG_PRECTOT'],
+          },
+        }),
+      );
+      expect(defaultClim.structuredContent).not.toHaveProperty('notice');
+
+      /** Captured tilted expansion checks returned SI_TILTED_* members individually. */
+      body = JSON.parse(
+        await readFile(
+          new URL('../../fixtures/climatology-tilted-1991-2020.json', import.meta.url),
+          'utf8',
+        ),
+      );
+      const tilted = await settle(
+        runToolContract(getClimatologyTool, {
+          latitude: 40,
+          longitude: -100,
+          community: 'RE',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+          selection: { mode: 'parameters', parameters: ['SI_EF_TILTED_SURFACE'] },
+        }),
+      );
+      expect(tilted.isError).not.toBe(true);
+      const tiltedNotice = (tilted.structuredContent as { notice: string }).notice;
+      expect(tiltedNotice).toContain('SI_TILTED_AVG_OPTIMAL');
+      expect(tiltedNotice).toContain('2001');
+      expect(text(tilted)).toContain(tiltedNotice);
+    });
+
+    it('emits TEMPO and IMERG UTC coverage floors on captured Paris TEMPO and daily/climatology IMERG calls (#63)', async () => {
+      entries = { ...dictionary, NO2_TROP_VCD: {}, IMERG_PRECTOT: {}, SFMC: {} };
+      body = JSON.parse(
+        await readFile(
+          new URL('../../fixtures/tempo-paris-all-null.json', import.meta.url),
+          'utf8',
+        ),
+      );
+      const paris = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'hourly',
+          latitude: 48.8566,
+          longitude: 2.3522,
+          timeStandard: 'UTC',
+          startDate: '2024-06-01',
+          endDate: '2024-06-03',
+          selection: { mode: 'parameters', parameters: ['NO2_TROP_VCD', 'T2M'] },
+        }),
+      );
+      expect(paris.isError).not.toBe(true);
+      const parisNotice = (paris.structuredContent as { notice: string }).notice;
+      expect(parisNotice).toContain('NO2_TROP_VCD');
+      expect(parisNotice).toContain('2023-08-02');
+      expect(parisNotice).toContain('North America');
+      expect(parisNotice).toContain('daylight');
+      expect(parisNotice).not.toContain('T2M');
+      expect(text(paris)).toContain(parisNotice);
+
+      /** Daily UTC IMERG + SFMC composes soil-wetness and 1998-01-01 floor hints. */
+      body = {
+        ...payload({
+          IMERG_PRECTOT: { '19971230': -999, '19971231': -999 },
+          SFMC: { '19971230': -999, '19971231': -999 },
+        }),
+        header: { fill_value: -999, time_standard: 'UTC', sources: [] },
+      } as typeof body;
+      const dailyImergSoil = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'daily',
+          latitude: 42.02,
+          longitude: -93.62,
+          timeStandard: 'UTC',
+          startDate: '1997-12-30',
+          endDate: '1997-12-31',
+          selection: { mode: 'parameters', parameters: ['IMERG_PRECTOT', 'SFMC'] },
+        }),
+      );
+      const dailyNotice = (dailyImergSoil.structuredContent as { notice: string }).notice;
+      expect(dailyNotice).toContain('GWETTOP, GWETROOT and GWETPROF');
+      expect(dailyNotice).toContain('1998-01-01');
+      expect(text(dailyImergSoil)).toContain(dailyNotice);
+
+      /** Climatology UTC all-null IMERG emits 1998-01-01 floor hint. */
+      body = {
+        ...payload({ IMERG_PRECTOT: { JAN: -999, ANN: -999 } }),
+        header: { fill_value: -999, time_standard: 'UTC', sources: [] },
+      } as typeof body;
+      const climImerg = await settle(
+        runToolContract(getClimatologyTool, {
+          latitude: 42.02,
+          longitude: -93.62,
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 1995,
+          selection: { mode: 'parameters', parameters: ['IMERG_PRECTOT'] },
+        }),
+      );
+      const climNotice = (climImerg.structuredContent as { notice: string }).notice;
+      expect(climNotice).toContain('IMERG_PRECTOT');
+      expect(climNotice).toContain('1998-01-01');
+      expect(text(climImerg)).toContain(climNotice);
     });
 
     it('accounts for persistent all-null and interim notices in canvas_required split sizing and recovery', async () => {

@@ -1,9 +1,11 @@
 /** @fileoverview POWER service behavior at the HTTP boundary. @module tests/services/power/power-service */
+import { readFile } from 'node:fs/promises';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { ErrorHandler } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POWER_LIMITS } from '@/config/server-config.js';
+import { RECOVERIES } from '@/services/power/errors.js';
 import { createPowerService, type PowerService } from '@/services/power/power-service.js';
 import { PowerRequestSchema, RegionRequestSchema } from '@/services/power/types.js';
 import { fakePower, INDICATORS_HEADERS, streamedBody } from '../../fake-power.js';
@@ -1497,5 +1499,400 @@ describe('custom-year climatology refusal and PRECTOT aliasing (#51)', () => {
     );
     expect(result.omittedParameters).toEqual([]);
     expect(result.request.parameter).toBe('PRECTOTCORR');
+  });
+});
+
+describe('upstream size refusals, HTTP 408 string messages, and body dataset_limit (#62)', () => {
+  const fullDict = Object.fromEntries(
+    [
+      'T2M',
+      'RH2M',
+      'WS2M',
+      'T2MDEW',
+      'PS',
+      'PSC',
+      'WSC',
+      'PRECTOTCORR',
+      'ALLSKY_SFC_SW_DWN',
+      'ALLSKY_SFC_SW_DNI',
+      'ALLSKY_SFC_SW_DIFF',
+      'ALLSKY_KT',
+    ].map((code) => [code, {}]),
+  );
+  const respondWith = (dataReply: (url: URL) => Response) =>
+    vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/parameters')) return Response.json(fullDict);
+      if (url.pathname.endsWith('/configuration'))
+        return Response.json({ settings: { start: '1981-01-01', end: '2025-12-31' } });
+      return dataReply(url);
+    });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-19T00:00:00Z'));
+  });
+  afterEach(() => {
+    for (const instance of services) instance.dispose();
+    services = [];
+    vi.useRealTimers();
+  });
+
+  it('extracts string messages from captured NASA HTTP 408 responses', async () => {
+    const raw = await readFile(
+      new URL('../../fixtures/upstream-408-processing-timeout.json', import.meta.url),
+      'utf8',
+    );
+    const fetcher = respondWith(
+      () => new Response(raw, { status: 408, headers: { 'content-type': 'application/json' } }),
+    );
+    const outcome = service(fetcher)
+      .point(daily(), createMockContext())
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const error = (await outcome) as McpError;
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: {
+        status: 408,
+        messages: ['The processing time limit has been exceeded for this request.'],
+        retryAttempts: 2,
+      },
+    });
+    expect(error.message).toBe(
+      'NASA POWER HTTP 408.\nstatus: 408\nmessages[0]: The processing time limit has been exceeded for this request.\nretryAttempts: 2',
+    );
+  });
+
+  it('falls back to raw body for blank string messages and filters non-string array messages', async () => {
+    const blankBody = JSON.stringify({ header: 'NASA timeout header', messages: '   ' });
+    const blankFetcher = respondWith(
+      () =>
+        new Response(blankBody, { status: 422, headers: { 'content-type': 'application/json' } }),
+    );
+    const blankOutcome = service(blankFetcher)
+      .point(daily(), createMockContext())
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await blankOutcome).toMatchObject({
+      data: { reason: 'upstream_rejected', status: 422, messages: [blankBody] },
+    });
+
+    const mixedFetcher = respondWith(() =>
+      Response.json(
+        { messages: ['Valid NASA message', 42, null, { nested: true }] },
+        { status: 422 },
+      ),
+    );
+    const mixedOutcome = service(mixedFetcher)
+      .point(daily(), createMockContext())
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await mixedOutcome).toMatchObject({
+      data: { reason: 'upstream_rejected', status: 422, messages: ['Valid NASA message'] },
+    });
+  });
+
+  it('tailors recovery for captured hourly 422 extent refusals using effective parameter count', async () => {
+    const raw = await readFile(
+      new URL('../../fixtures/upstream-422-hourly-extent.json', import.meta.url),
+      'utf8',
+    );
+    const verbatim =
+      'The please shorten your requested time extent for a JSON formatted data request.';
+    const cases: Array<{
+      label: string;
+      input: Record<string, unknown>;
+      expectedCount: number;
+      expectedDays: string;
+    }> = [
+      {
+        label: '5 explicit parameters',
+        input: {
+          selection: { mode: 'parameters', parameters: ['T2M', 'RH2M', 'WS2M', 'T2MDEW', 'PS'] },
+        },
+        expectedCount: 5,
+        expectedDays: '2,500',
+      },
+      {
+        label: '2 explicit + implied PSC and WSC (4 effective)',
+        input: {
+          selection: { mode: 'parameters', parameters: ['T2M', 'RH2M'] },
+          siteElevation: 100,
+          windElevation: 50,
+          windSurface: 'airport_ice',
+        },
+        expectedCount: 4,
+        expectedDays: '3,125',
+      },
+      {
+        label: 'deduplicated explicit PSC + siteElevation (2 effective)',
+        input: {
+          selection: { mode: 'parameters', parameters: ['T2M', 'PSC'] },
+          siteElevation: 100,
+        },
+        expectedCount: 2,
+        expectedDays: '6,250',
+      },
+      {
+        label: 'solar_pv preset + implied PSC (6 effective)',
+        input: {
+          selection: { mode: 'preset', preset: 'solar_pv' },
+          siteElevation: 50,
+        },
+        expectedCount: 6,
+        expectedDays: '2,083',
+      },
+      {
+        label: 'deduplicated PRECTOT alias (1 effective)',
+        input: {
+          selection: { mode: 'parameters', parameters: ['PRECTOT', 'PRECTOTCORR'] },
+        },
+        expectedCount: 1,
+        expectedDays: '12,500',
+      },
+    ];
+    for (const { label, input, expectedCount, expectedDays } of cases) {
+      const fetcher = respondWith(
+        () => new Response(raw, { status: 422, headers: { 'content-type': 'application/json' } }),
+      );
+      const outcome = service(fetcher)
+        .point(
+          daily({
+            temporalResolution: 'hourly',
+            community: 'RE',
+            startDate: '2010-01-01',
+            endDate: '2019-12-31',
+            ...input,
+          }),
+          createMockContext(),
+        )
+        .catch((error) => error);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const error = (await outcome) as McpError;
+      expect(error, label).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'upstream_rejected',
+          retryable: false,
+          status: 422,
+          messages: [verbatim],
+        },
+      });
+      expect(error.message, label).toContain(`messages[0]: ${verbatim}`);
+      const hint = (error.data?.recovery as { hint?: string } | undefined)?.hint ?? '';
+      expect(hint, label).toContain('300,000');
+      expect(hint, label).toContain(expectedDays);
+      expect(hint, label).toContain(
+        `${expectedCount} effective ${expectedCount === 1 ? 'parameter' : 'parameters'}`,
+      );
+      expect(hint, label).toMatch(/approximate|rough|not guaranteed/i);
+      expect(hint, label).toContain('nasa_power_list_reference topic coverage');
+    }
+  });
+
+  it('matches hourly 422 extent wording resiliently if NASA fixes its typo or punctuation', async () => {
+    const variant = 'PLEASE SHORTEN YOUR REQUESTED TIME EXTENT FOR A JSON-FORMATTED DATA REQUEST';
+    const fetcher = respondWith(() => Response.json({ messages: [variant] }, { status: 422 }));
+    const outcome = service(fetcher)
+      .point(
+        daily({
+          temporalResolution: 'hourly',
+          startDate: '2010-01-01',
+          endDate: '2019-12-31',
+          selection: { mode: 'parameters', parameters: ['T2M', 'RH2M', 'WS2M', 'T2MDEW', 'PS'] },
+        }),
+        createMockContext(),
+      )
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const error = (await outcome) as McpError;
+    expect(error.data?.messages).toEqual([variant]);
+    expect((error.data?.recovery as { hint?: string } | undefined)?.hint).toContain('2,500');
+  });
+
+  it('tailors recovery for captured daily regional 422 366-day refusals', async () => {
+    const raw = await readFile(
+      new URL('../../fixtures/upstream-422-region-366days.json', import.meta.url),
+      'utf8',
+    );
+    const verbatim = 'Please do not request a time period greater than 366 days.';
+    const fetcher = respondWith(
+      () => new Response(raw, { status: 422, headers: { 'content-type': 'application/json' } }),
+    );
+    const outcome = service(fetcher)
+      .region(
+        RegionRequestSchema.parse({
+          temporalResolution: 'daily',
+          community: 'AG',
+          latitudeMin: 40,
+          latitudeMax: 43,
+          longitudeMin: -100,
+          longitudeMax: -97,
+          parameter: 'T2M',
+          startDate: '2020-01-01',
+          endDate: '2021-01-01',
+        }),
+        createMockContext(),
+      )
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const error = (await outcome) as McpError;
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: {
+        reason: 'upstream_rejected',
+        retryable: false,
+        status: 422,
+        messages: [verbatim],
+      },
+    });
+    expect(error.message).toContain(`messages[0]: ${verbatim}`);
+    const hint = (error.data?.recovery as { hint?: string } | undefined)?.hint ?? '';
+    expect(hint).toContain('366 days');
+    expect(hint).toMatch(/split/i);
+    expect(hint).toContain('nasa_power_list_reference topic coverage');
+  });
+
+  it('leaves unrelated 422s on hourly point and daily region with default upstream_rejected recovery', async () => {
+    const pointFetcher = respondWith(() =>
+      Response.json({ messages: ['The latitude must be between -90 and 90.'] }, { status: 422 }),
+    );
+    const pointErr = (await (() => {
+      const p = service(pointFetcher)
+        .point(
+          daily({ temporalResolution: 'hourly', startDate: '2020-01-01', endDate: '2020-01-02' }),
+          createMockContext(),
+        )
+        .catch((error) => error);
+      return vi.advanceTimersByTimeAsync(5_000).then(() => p);
+    })()) as McpError;
+    expect(pointErr.data).toMatchObject({
+      reason: 'upstream_rejected',
+      status: 422,
+      messages: ['The latitude must be between -90 and 90.'],
+      recovery: { hint: RECOVERIES.upstream_rejected },
+    });
+
+    const regionFetcher = respondWith(() =>
+      Response.json(
+        { messages: ['Please do not request a region greater than 10 degrees.'] },
+        { status: 422 },
+      ),
+    );
+    const regionErr = (await (() => {
+      const p = service(regionFetcher)
+        .region(
+          RegionRequestSchema.parse({
+            temporalResolution: 'daily',
+            latitudeMin: 40,
+            latitudeMax: 42,
+            longitudeMin: -100,
+            longitudeMax: -98,
+            parameter: 'T2M',
+            startDate: '2020-01-01',
+            endDate: '2020-01-02',
+          }),
+          createMockContext(),
+        )
+        .catch((error) => error);
+      return vi.advanceTimersByTimeAsync(5_000).then(() => p);
+    })()) as McpError;
+    expect(regionErr.data).toMatchObject({
+      reason: 'upstream_rejected',
+      status: 422,
+      messages: ['Please do not request a region greater than 10 degrees.'],
+      recovery: { hint: RECOVERIES.upstream_rejected },
+    });
+  });
+
+  it('reports structured bodyBytes and comparisonBodyBytes lower bounds with surface-tailored recoveries', async () => {
+    const oversized = new Uint8Array(POWER_LIMITS.bodyBytes + 1);
+    const pointFetcher = respondWith(() => new Response(oversized));
+    const pointPending = service(pointFetcher)
+      .point(daily(), createMockContext())
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const pointErr = (await pointPending) as McpError;
+    expect(pointErr.data).toMatchObject({
+      reason: 'dataset_limit',
+      limit: 'bodyBytes',
+      unit: 'bytes',
+      threshold: POWER_LIMITS.bodyBytes,
+      lowerBound: true,
+    });
+    expect(Number(pointErr.data?.measured)).toBeGreaterThan(POWER_LIMITS.bodyBytes);
+    expect(pointErr.message).toContain('limit: bodyBytes');
+    expect(pointErr.message).toContain('unit: bytes');
+    expect(pointErr.message).toContain(`threshold: ${POWER_LIMITS.bodyBytes}`);
+    expect(pointErr.message).toContain('lowerBound: true');
+    expect((pointErr.data?.recovery as { hint?: string } | undefined)?.hint).toMatch(
+      /narrow.*date window.*parameters/i,
+    );
+
+    const regionFetcher = respondWith(() => new Response(oversized));
+    const regionPending = service(regionFetcher)
+      .region(
+        RegionRequestSchema.parse({
+          temporalResolution: 'daily',
+          latitudeMin: 40,
+          latitudeMax: 42,
+          longitudeMin: -100,
+          longitudeMax: -98,
+          parameter: 'T2M',
+          startDate: '2020-01-01',
+          endDate: '2020-01-02',
+        }),
+        createMockContext(),
+      )
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const regionErr = (await regionPending) as McpError;
+    expect(regionErr.data).toMatchObject({
+      reason: 'dataset_limit',
+      limit: 'bodyBytes',
+      unit: 'bytes',
+      threshold: POWER_LIMITS.bodyBytes,
+      lowerBound: true,
+    });
+    expect((regionErr.data?.recovery as { hint?: string } | undefined)?.hint).toMatch(
+      /date window|bounding box/i,
+    );
+    expect((regionErr.data?.recovery as { hint?: string } | undefined)?.hint).not.toMatch(
+      /location/i,
+    );
+
+    const MiB = 1024 * 1024;
+    const json = JSON.stringify(point);
+    const padded = (bytes: number) => new Response(json + ' '.repeat(bytes - json.length));
+    let calls = 0;
+    const compInstance = service(
+      respondWith(() => {
+        calls++;
+        return padded(calls <= 2 ? 15 * MiB : 3 * MiB);
+      }),
+    );
+    const ctx = createMockContext();
+    const budget = compInstance.createCallBudget(ctx, true);
+    const first = compInstance.point(daily({ latitude: 1 }), ctx, budget);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first;
+    const second = compInstance.point(daily({ latitude: 2 }), ctx, budget);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await second;
+    const third = compInstance.point(daily({ latitude: 3 }), ctx, budget).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const compErr = (await third) as McpError;
+    expect(compErr.data).toMatchObject({
+      reason: 'dataset_limit',
+      limit: 'comparisonBodyBytes',
+      unit: 'bytes',
+      threshold: POWER_LIMITS.comparisonBodyBytes,
+      lowerBound: true,
+    });
+    expect(Number(compErr.data?.measured)).toBeGreaterThan(POWER_LIMITS.comparisonBodyBytes);
+    expect((compErr.data?.recovery as { hint?: string } | undefined)?.hint).toMatch(
+      /fewer locations/i,
+    );
   });
 });

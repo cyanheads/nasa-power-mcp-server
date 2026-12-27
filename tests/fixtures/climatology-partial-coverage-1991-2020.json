@@ -1,0 +1,111 @@
+{
+  "type": "Feature",
+  "geometry": { "type": "Point", "coordinates": [-100.0, 40.0, 723.71] },
+  "properties": {
+    "parameter": {
+      "ALLSKY_SFC_SW_DIFF": {
+        "JAN": 1.0525,
+        "FEB": 1.4294,
+        "MAR": 1.8336,
+        "APR": 2.2201,
+        "MAY": 2.545,
+        "JUN": 2.556,
+        "JUL": 2.4381,
+        "AUG": 2.2306,
+        "SEP": 1.6941,
+        "OCT": 1.2796,
+        "NOV": 1.0068,
+        "DEC": 0.8751,
+        "ANN": 1.7648
+      },
+      "ALLSKY_SFC_SW_DNI": {
+        "JAN": 3.8978,
+        "FEB": 4.1086,
+        "MAR": 4.9218,
+        "APR": 5.4636,
+        "MAY": 5.7073,
+        "JUN": 6.8464,
+        "JUL": 6.9178,
+        "AUG": 6.0865,
+        "SEP": 5.8968,
+        "OCT": 5.2048,
+        "NOV": 4.427,
+        "DEC": 3.6311,
+        "ANN": 5.2635
+      },
+      "ALLSKY_SFC_SW_DWN": {
+        "JAN": 2.3166,
+        "FEB": 3.1305,
+        "MAR": 4.2761,
+        "APR": 5.3103,
+        "MAY": 6.0428,
+        "JUN": 6.9453,
+        "JUL": 6.8322,
+        "AUG": 5.9694,
+        "SEP": 4.8608,
+        "OCT": 3.5334,
+        "NOV": 2.4757,
+        "DEC": 1.9639,
+        "ANN": 4.4768
+      },
+      "IMERG_PRECTOT": {
+        "JAN": 0.39,
+        "FEB": 0.47,
+        "MAR": 0.96,
+        "APR": 2.26,
+        "MAY": 3.35,
+        "JUN": 3.16,
+        "JUL": 2.98,
+        "AUG": 2.58,
+        "SEP": 1.71,
+        "OCT": 1.29,
+        "NOV": 0.71,
+        "DEC": 0.65,
+        "ANN": 1.71
+      },
+      "T2M": {
+        "JAN": -1.71,
+        "FEB": 0.28,
+        "MAR": 5.66,
+        "APR": 11.08,
+        "MAY": 17.35,
+        "JUN": 23.44,
+        "JUL": 26.44,
+        "AUG": 24.97,
+        "SEP": 20.19,
+        "OCT": 12.02,
+        "NOV": 4.39,
+        "DEC": -0.84,
+        "ANN": 12.0
+      }
+    }
+  },
+  "header": {
+    "title": "NASA/POWER Source Native Resolution Climatology Climatologies",
+    "api": { "version": "v2.10.2", "name": "POWER Climatology API" },
+    "sources": ["MERRA2", "SRB", "SYN1DEG", "IMERG", "POWER"],
+    "fill_value": -999.0,
+    "time_standard": "UTC",
+    "range": "30-year Meteorological and Solar Monthly & Annual Climatologies (January 1991 - December 2020)"
+  },
+  "messages": [
+    "The requested parameters are computed for a custom climatological period (January 1991 - December 2020)"
+  ],
+  "parameters": {
+    "ALLSKY_SFC_SW_DIFF": {
+      "units": "kW-hr/m^2/day",
+      "longname": "All Sky Surface Shortwave Diffuse Irradiance"
+    },
+    "ALLSKY_SFC_SW_DNI": {
+      "units": "kW-hr/m^2/day",
+      "longname": "All Sky Surface Shortwave Downward Direct Normal Irradiance"
+    },
+    "ALLSKY_SFC_SW_DWN": {
+      "units": "kW-hr/m^2/day",
+      "longname": "All Sky Surface Shortwave Downward Irradiance"
+    },
+    "IMERG_PRECTOT": { "units": "mm/day", "longname": "Total Precipitation" },
+    "T2M": { "units": "C", "longname": "Temperature at 2 Meters" }
+  },
+  "times": { "data": 1.899, "process": 0.1 }
+}

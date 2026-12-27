@@ -2,6 +2,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POWER_LIMITS } from '@/config/server-config.js';
 import { getDesignConditionsTool } from '@/mcp-server/tools/definitions/nasa-power-get-design-conditions.tool.js';
 import { listReferenceTool } from '@/mcp-server/tools/definitions/nasa-power-list-reference.tool.js';
 import {
@@ -108,8 +109,8 @@ describe('nasa_power_get_design_conditions', () => {
         recovery,
         thrownBy,
       })),
-    ).toEqual(
-      (
+    ).toEqual([
+      ...(
         [
           'invalid_window',
           'upstream_rejected',
@@ -117,7 +118,56 @@ describe('nasa_power_get_design_conditions', () => {
           'request_queue_full',
         ] as const
       ).map((reason) => ({ reason, recovery: RECOVERIES[reason], thrownBy: 'service' })),
+      {
+        reason: 'dataset_limit',
+        recovery:
+          'Retry later; if the design-conditions response still exceeds the size limit, report it to the server maintainer. Year range changes do not reduce the fixed Indicators summary response.',
+        thrownBy: 'service',
+      },
+    ]);
+  });
+
+  it('surfaces fixed-shape dataset_limit recovery on both surfaces when Indicators point body exceeds bodyBytes', async () => {
+    const expectedRecovery =
+      'Retry later; if the design-conditions response still exceeds the size limit, report it to the server maintainer. Year range changes do not reduce the fixed Indicators summary response.';
+    serve(() =>
+      Response.json({
+        metadata: seattle.metadata,
+        padding: 'x'.repeat(POWER_LIMITS.bodyBytes + 1),
+      }),
     );
+    const result = await call({ ...SEATTLE, ...WINDOW });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'dataset_limit',
+          limit: 'bodyBytes',
+          unit: 'bytes',
+          threshold: POWER_LIMITS.bodyBytes,
+          measured: expect.any(Number),
+          lowerBound: true,
+          recovery: { hint: expectedRecovery },
+        },
+      },
+    });
+    const { error } = result.structuredContent as {
+      error: { data: { measured: number; recovery: { hint: string } } };
+    };
+    expect(error.data.measured).toBeGreaterThan(POWER_LIMITS.bodyBytes);
+    expect(error.data.recovery.hint).not.toMatch(
+      /narrow.*(?:startYear|endYear|year|range)|fewer parameters/i,
+    );
+    const declared = getDesignConditionsTool.errors?.find(
+      (entry) => entry.reason === 'dataset_limit',
+    );
+    expect(declared?.recovery).toBe(error.data.recovery.hint);
+    const decoded = markdownText(text(result));
+    expect(decoded).toContain(expectedRecovery);
+    expect(decoded).toContain('dataset_limit');
+    expect(decoded).toContain('limit: bodyBytes');
+    expect(decoded).toContain('lowerBound: true');
   });
 
   it('returns every Seattle 2020-2024 value with header provenance on both surfaces', async () => {
@@ -391,20 +441,26 @@ describe('nasa_power_list_reference design-condition coverage', () => {
     expect(text(result)).toContain(`[${INDICATORS_DOCS}](<${INDICATORS_DOCS}>)`);
   });
 
-  it('renders every coverage entry as one row of a column table in content[]', async () => {
+  it('renders every coverage entry faithfully in content[]', async () => {
     const result = await runToolContract(listReferenceTool, { topic: 'coverage' });
     const { entries } = result.structuredContent as {
-      entries: { code: string; description: string; resolutions: string[]; earliestDate: string }[];
+      entries: {
+        code: string;
+        description: string;
+        resolutions?: string[];
+        earliestDate?: string;
+      }[];
     };
     const rendered = markdownText(text(result));
-    expect(rendered).toContain(
-      'entries: Records with ordered columns [code, description, resolutions, earliestDate]',
-    );
-    expect(entries).toHaveLength(4);
-    for (const { code, description, resolutions, earliestDate } of entries)
-      expect(rendered).toContain(
-        `[${code}, ${description}, [${resolutions.join(', ')}], ${earliestDate}]`,
-      );
+    expect(entries).toHaveLength(8);
+    for (const { code, description, resolutions, earliestDate } of entries) {
+      expect(rendered).toContain(code);
+      expect(rendered).toContain(description);
+      if (resolutions) {
+        for (const resolution of resolutions) expect(rendered).toContain(resolution);
+      }
+      if (earliestDate) expect(rendered).toContain(earliestDate);
+    }
   });
 
   it('keeps the Indicators docs off topics that do not cover design conditions', async () => {

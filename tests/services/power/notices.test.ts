@@ -189,13 +189,18 @@ describe('datasetNotices (#49, #52, #53)', () => {
   });
 
   it.each([
-    ['daily', 'IMERG_PRECTOT', 'IMERG'],
-    ['monthly', 'IMERG_PRECTOT', 'IMERG'],
-    ['climatology', 'IMERG_PRECTOT', 'IMERG'],
-    ['hourly', 'NO2_TROP_VCD', 'TEMPO'],
+    ['daily', 'IMERG_PRECTOT', 'IMERG', 'IMERG observations begin 1998-01-01.'],
+    ['monthly', 'IMERG_PRECTOT', 'IMERG', 'IMERG observations begin 1998-01-01.'],
+    ['climatology', 'IMERG_PRECTOT', 'IMERG', 'IMERG observations begin 1998-01-01.'],
+    [
+      'hourly',
+      'NO2_TROP_VCD',
+      'TEMPO',
+      'TEMPO observations begin 2023-08-02 over North America during daylight hours.',
+    ],
   ] as const)(
-    'switches %s %s between UTC-only notice under LST and generic notice under UTC',
-    (resolution: Resolution, code, sourceName) => {
+    'switches %s %s between UTC-only notice under LST and coverage-floor notice under UTC',
+    (resolution: Resolution, code, sourceName, floorHint) => {
       const lst = datasetNotices(
         makeDataset({
           request: { temporalResolution: resolution, timeStandard: 'LST' },
@@ -215,7 +220,7 @@ describe('datasetNotices (#49, #52, #53)', () => {
         }),
       );
       expect(utc).toBe(
-        `No valid values for ${code} in this window: NASA returned only fill values. Try another code or window.`,
+        `No valid values for ${code} in this window: NASA returned only fill values. Try another code or window. ${floorHint}`,
       );
 
       /** Valid 0 or non-zero value under LST stays completely quiet. */
@@ -230,6 +235,117 @@ describe('datasetNotices (#49, #52, #53)', () => {
       ).toBeUndefined();
     },
   );
+
+  it('appends UTC coverage floors for every IMERG and TEMPO code and composes cleanly with soil-wetness hints (#63)', () => {
+    for (const code of UTC_ONLY_PARAMETERS.daily) {
+      expect(
+        datasetNotices(
+          makeDataset({
+            request: { temporalResolution: 'daily', timeStandard: 'UTC' },
+            parameters: [{ code }],
+            rows: [row({ [code]: null })],
+          }),
+        ),
+      ).toBe(
+        `No valid values for ${code} in this window: NASA returned only fill values. Try another code or window. IMERG observations begin 1998-01-01.`,
+      );
+    }
+
+    for (const code of UTC_ONLY_PARAMETERS.hourly) {
+      expect(
+        datasetNotices(
+          makeDataset({
+            request: { temporalResolution: 'hourly', timeStandard: 'UTC' },
+            parameters: [{ code }],
+            rows: [row({ [code]: null })],
+          }),
+        ),
+      ).toBe(
+        `No valid values for ${code} in this window: NASA returned only fill values. Try another code or window. TEMPO observations begin 2023-08-02 over North America during daylight hours.`,
+      );
+    }
+
+    /** Multiple IMERG codes emit the coverage floor once. */
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'daily',
+            timeStandard: 'UTC',
+            selection: {
+              mode: 'parameters',
+              parameters: ['IMERG_PRECTOT', 'IMERG_PRECTOT_COUNT', 'IMERG_PRECLIQUID_PROB'],
+            },
+          },
+          parameters: [
+            { code: 'IMERG_PRECTOT' },
+            { code: 'IMERG_PRECTOT_COUNT' },
+            { code: 'IMERG_PRECLIQUID_PROB' },
+          ],
+          rows: [
+            row({ IMERG_PRECTOT: null, IMERG_PRECTOT_COUNT: null, IMERG_PRECLIQUID_PROB: null }),
+          ],
+        }),
+      ),
+    ).toBe(
+      'No valid values for IMERG_PRECTOT, IMERG_PRECTOT_COUNT, IMERG_PRECLIQUID_PROB in this window: NASA returned only fill values. Try another code or window. IMERG observations begin 1998-01-01.',
+    );
+
+    /** Soil-moisture + IMERG all-null under UTC compose both hints. */
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'daily',
+            timeStandard: 'UTC',
+            selection: { mode: 'parameters', parameters: ['IMERG_PRECTOT', 'SFMC'] },
+          },
+          parameters: [{ code: 'IMERG_PRECTOT' }, { code: 'SFMC' }],
+          rows: [row({ IMERG_PRECTOT: null, SFMC: null })],
+        }),
+      ),
+    ).toBe(
+      'No valid values for IMERG_PRECTOT, SFMC in this window: NASA returned only fill values. Try another code or window; for soil wetness, GWETTOP, GWETROOT and GWETPROF are served. IMERG observations begin 1998-01-01.',
+    );
+
+    /** Soil-moisture + TEMPO all-null under UTC compose both hints. */
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'hourly',
+            timeStandard: 'UTC',
+            selection: { mode: 'parameters', parameters: ['NO2_TROP_VCD', 'SFMC'] },
+          },
+          parameters: [{ code: 'NO2_TROP_VCD' }, { code: 'SFMC' }],
+          rows: [row({ NO2_TROP_VCD: null, SFMC: null })],
+        }),
+      ),
+    ).toBe(
+      'No valid values for NO2_TROP_VCD, SFMC in this window: NASA returned only fill values. Try another code or window; for soil wetness, GWETTOP, GWETROOT and GWETPROF are served. TEMPO observations begin 2023-08-02 over North America during daylight hours.',
+    );
+
+    /** Non-IMERG/TEMPO and out-of-resolution codes under UTC stay generic. */
+    for (const [resolution, code] of [
+      ['daily', 'PRECTOTCORR'],
+      ['hourly', 'ALLSKY_SRF_ALB'],
+      ['hourly', 'IMERG_PRECTOT'],
+      ['daily', 'ALBEDO'],
+      ['daily', 'GWM_HEIGHT'],
+    ] as const) {
+      expect(
+        datasetNotices(
+          makeDataset({
+            request: { temporalResolution: resolution, timeStandard: 'UTC' },
+            parameters: [{ code }],
+            rows: [row({ [code]: null })],
+          }),
+        ),
+      ).toBe(
+        `No valid values for ${code} in this window: NASA returned only fill values. Try another code or window.`,
+      );
+    }
+  });
 
   it('appends the soil-wetness hint once for SFMC/RZMC*/PRMC* and never for other all-null codes', () => {
     expect([...SOIL_WETNESS_HINT_PARAMETERS].toSorted()).toEqual([
@@ -580,5 +696,518 @@ describe('comparisonNotices (#49, #52, #53)', () => {
     ).toBe(
       'No valid values for SI_TRACKER_AVG in this window: NASA returned only fill values. Try another code or window.',
     );
+  });
+
+  it('appends UTC IMERG/TEMPO coverage floors in comparisons only when all sites are null (#63)', () => {
+    const allNullTempo = comparisonNotices(
+      makeComparison({
+        request: { temporalResolution: 'hourly', timeStandard: 'UTC' },
+        locations: [
+          {
+            locationId: 'location_1',
+            metadata: { sources: ['MERRA2'] },
+            parameters: [{ code: 'NO2_TROP_VCD' }],
+            expansions: {},
+            omittedParameters: [],
+          },
+          {
+            locationId: 'location_2',
+            metadata: { sources: ['MERRA2'] },
+            parameters: [{ code: 'NO2_TROP_VCD' }],
+            expansions: {},
+            omittedParameters: [],
+          },
+        ],
+        rows: [
+          row({ locationId: 'location_1', NO2_TROP_VCD: null }),
+          row({ locationId: 'location_2', NO2_TROP_VCD: null }),
+        ],
+      }),
+    );
+    expect(allNullTempo).toBe(
+      'No valid values for NO2_TROP_VCD in this window: NASA returned only fill values. Try another code or window. TEMPO observations begin 2023-08-02 over North America during daylight hours.',
+    );
+
+    const oneValidImerg = comparisonNotices(
+      makeComparison({
+        request: { temporalResolution: 'daily', timeStandard: 'UTC' },
+        locations: [
+          {
+            locationId: 'location_1',
+            metadata: { sources: ['IMERG'] },
+            parameters: [{ code: 'IMERG_PRECTOT' }],
+            expansions: {},
+            omittedParameters: [],
+          },
+          {
+            locationId: 'location_2',
+            metadata: { sources: ['IMERG'] },
+            parameters: [{ code: 'IMERG_PRECTOT' }],
+            expansions: {},
+            omittedParameters: [],
+          },
+        ],
+        rows: [
+          row({ locationId: 'location_1', IMERG_PRECTOT: null }),
+          row({ locationId: 'location_2', IMERG_PRECTOT: 0.14 }),
+        ],
+      }),
+    );
+    expect(oneValidImerg).toBeUndefined();
+  });
+});
+
+describe('climatology partial-coverage notices (#59)', () => {
+  function climRow(
+    overrides: Partial<ObservationRow> & Record<string, string | number | null>,
+  ): ObservationRow {
+    return row({
+      periodKey: 'ANN',
+      periodKind: 'climatology_annual',
+      date: null,
+      year: null,
+      month: null,
+      ...overrides,
+    });
+  }
+
+  it('characterization: stays quiet for default climatologies, non-climatology resolutions, and 1981 or unverified codes', () => {
+    const quietCodes = [
+      'T2M',
+      'CDD0',
+      'CDD10',
+      'CDD18_3',
+      'DISPH',
+      'DAY_HOURS',
+      'CLRSKY_DAYS',
+      'T2M_00',
+      'T2M_23',
+      'PRECTOTCORR_12',
+      'WS10M_00',
+      'SG_SZA_12',
+      'CD_DB_EXTREME_MAX_05',
+      'INSOL_CONSEC_01_MIN',
+      'ALLSKY_SFC_SW_DWN_24',
+      'UNKNOWN_CODE',
+    ];
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'climatology',
+            timeStandard: 'UTC',
+            startYear: 1981,
+            endYear: 2020,
+          },
+          parameters: quietCodes.map((code) => ({ code })),
+          rows: [climRow(Object.fromEntries(quietCodes.map((code) => [code, 1.5])))],
+        }),
+      ),
+    ).toBeUndefined();
+
+    /** Default climatology (no startYear/endYear) stays quiet even for 2001 codes. */
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: { temporalResolution: 'climatology', timeStandard: 'UTC' },
+          parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }, { code: 'IMERG_PRECTOT' }],
+          rows: [climRow({ ALLSKY_SFC_SW_DNI: 5.26, IMERG_PRECTOT: 1.71 })],
+        }),
+      ),
+    ).toBeUndefined();
+
+    /** Non-climatology resolutions with startYear/endYear (e.g. monthly) stay quiet. */
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'monthly',
+            timeStandard: 'UTC',
+            startYear: 1991,
+            endYear: 2020,
+          },
+          parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }, { code: 'IMERG_PRECTOT' }],
+          rows: [
+            row({
+              periodKey: '202001',
+              periodKind: 'month',
+              ALLSKY_SFC_SW_DNI: 5.2,
+              IMERG_PRECTOT: 1.1,
+            }),
+          ],
+        }),
+      ),
+    ).toBeUndefined();
+  });
+
+  const CODES_1984 = [
+    'ALLSKY_SFC_SW_DWN',
+    'ALLSKY_SFC_SW_DIFF',
+    'ALLSKY_SFC_SW_UP',
+    'ALLSKY_SFC_SW_DWN_SD',
+    'ALLSKY_SFC_LW_DWN',
+    'ALLSKY_SFC_LW_UP',
+    'ALLSKY_SFC_PAR_TOT',
+    'ALLSKY_KT',
+    'CLOUD_AMT',
+    'CLRSKY_SFC_SW_DWN',
+    'CLRSKY_SFC_SW_UP',
+    'CLRSKY_SFC_LW_DWN',
+    'CLRSKY_SFC_LW_UP',
+    'CLRSKY_KT',
+    'TOA_SW_DWN',
+  ] as const;
+
+  const CODES_2001 = [
+    'ALLSKY_SFC_SW_DNI',
+    'ALLSKY_SFC_SW_DIRH',
+    'CLRSKY_SFC_SW_DIFF',
+    'CLRSKY_SFC_SW_DNI',
+    'CLRSKY_SFC_SW_DIRH',
+    'ALLSKY_SFC_PAR_DIFF',
+    'ALLSKY_SFC_PAR_DIRH',
+    'CLRSKY_SFC_PAR_TOT',
+    'CLRSKY_SFC_PAR_DIFF',
+    'CLRSKY_SFC_PAR_DIRH',
+    'ALLSKY_SFC_UVA',
+    'ALLSKY_SFC_UVB',
+    'ALLSKY_SFC_UV_INDEX',
+    'ALLSKY_NKT',
+    'CLRSKY_NKT',
+    'ALLSKY_SRF_ALB',
+    'CLRSKY_SRF_ALB',
+    'SRF_ALB_ADJ',
+    'CLOUD_OD',
+    'CLOUD_AMT_DAY',
+    'CLOUD_AMT_NIGHT',
+    'TOA_SW_DNI',
+    'AOD_55',
+    'AOD_84',
+    'AOD_55_ADJ',
+    'MIDDAY_INSOL',
+    'AIRMASS',
+    'PSH',
+    'ALLSKY_SFC_SW_DWN_MAX',
+    'ALLSKY_SFC_SW_DWN_MIN',
+    'ALLSKY_SFC_SW_DNI_MAX',
+    'ALLSKY_SFC_SW_DNI_MIN',
+    'ALLSKY_SFC_SW_DNI_SD',
+    'SI_TILTED_AVG_HORIZONTAL',
+    'SI_TILTED_AVG_OPTIMAL_ANG_ORT',
+    'SI_TRACKER_AVG_DUAL',
+    'ALLSKY_SFC_SW_DWN_00',
+    'ALLSKY_SFC_SW_DWN_23',
+    'ALLSKY_SFC_SW_DWN_12_MAX',
+    'ALLSKY_SFC_SW_DNI_00_MIN',
+    'AIRMASS_12',
+    'CLOUD_AMT_06',
+    'CLRSKY_SFC_SW_DWN_12',
+  ] as const;
+
+  it('flags every curated 1984, 1998, and 2001 code when its start year falls in (startYear, endYear]', () => {
+    for (const code of CODES_1984) {
+      const hit = datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'climatology',
+            timeStandard: 'UTC',
+            startYear: 1981,
+            endYear: 2020,
+          },
+          parameters: [{ code }],
+          rows: [climRow({ [code]: 4.2 })],
+        }),
+      );
+      expect(hit, `${code} in 1981-2020`).toContain(code);
+      expect(hit, `${code} earliest 1984`).toContain('1984');
+      expect(
+        datasetNotices(
+          makeDataset({
+            request: {
+              temporalResolution: 'climatology',
+              timeStandard: 'UTC',
+              startYear: 1984,
+              endYear: 2020,
+            },
+            parameters: [{ code }],
+            rows: [climRow({ [code]: 4.2 })],
+          }),
+        ),
+        `${code} in 1984-2020`,
+      ).toBeUndefined();
+    }
+
+    const imergHit = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+        },
+        parameters: [{ code: 'IMERG_PRECTOT' }],
+        rows: [climRow({ IMERG_PRECTOT: 1.71 })],
+      }),
+    );
+    expect(imergHit).toContain('IMERG_PRECTOT');
+    expect(imergHit).toContain('1998');
+
+    for (const code of CODES_2001) {
+      const value = code.endsWith('_ORT') ? 'S' : 5.2;
+      const hit = datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'climatology',
+            timeStandard: 'UTC',
+            startYear: 1991,
+            endYear: 2020,
+          },
+          parameters: [{ code }],
+          rows: [climRow({ [code]: value })],
+        }),
+      );
+      expect(hit, `${code} in 1991-2020`).toContain(code);
+      expect(hit, `${code} earliest 2001`).toContain('2001');
+      expect(hit, `${code} must not claim averages (#50)`).not.toMatch(/\baverage[ds]?\b/i);
+      expect(
+        datasetNotices(
+          makeDataset({
+            request: {
+              temporalResolution: 'climatology',
+              timeStandard: 'UTC',
+              startYear: 2001,
+              endYear: 2020,
+            },
+            parameters: [{ code }],
+            rows: [climRow({ [code]: value })],
+          }),
+        ),
+        `${code} in 2001-2020`,
+      ).toBeUndefined();
+    }
+  });
+
+  it('enforces (startYear, endYear] boundaries and skips omitted or all-null parameters', () => {
+    /** 1991-2020 with mixed 1981, 1984, 1998, 2001 flags only 1998 and 2001. */
+    const mixed = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+          selection: {
+            mode: 'parameters',
+            parameters: [
+              'ALLSKY_SFC_SW_DNI',
+              'ALLSKY_SFC_SW_DWN',
+              'ALLSKY_SFC_SW_DIFF',
+              'T2M',
+              'IMERG_PRECTOT',
+            ],
+          },
+        },
+        parameters: [
+          { code: 'ALLSKY_SFC_SW_DIFF' },
+          { code: 'ALLSKY_SFC_SW_DNI' },
+          { code: 'ALLSKY_SFC_SW_DWN' },
+          { code: 'IMERG_PRECTOT' },
+          { code: 'T2M' },
+        ],
+        rows: [
+          climRow({
+            ALLSKY_SFC_SW_DNI: 5.2635,
+            ALLSKY_SFC_SW_DWN: 4.4768,
+            ALLSKY_SFC_SW_DIFF: 1.7648,
+            T2M: 12.0,
+            IMERG_PRECTOT: 1.71,
+          }),
+        ],
+      }),
+    );
+    expect(mixed).toContain('ALLSKY_SFC_SW_DNI');
+    expect(mixed).toContain('2001');
+    expect(mixed).toContain('IMERG_PRECTOT');
+    expect(mixed).toContain('1998');
+    expect(mixed).not.toContain('ALLSKY_SFC_SW_DWN');
+    expect(mixed).not.toContain('ALLSKY_SFC_SW_DIFF');
+    expect(mixed).not.toContain('T2M');
+
+    /** Out-of-window starts: 1981-1990 flags 1984 only, skips 1998 and 2001; 1981-1983 skips 1984. */
+    const w81_90 = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1981,
+          endYear: 1990,
+        },
+        parameters: [
+          { code: 'ALLSKY_SFC_SW_DWN' },
+          { code: 'IMERG_PRECTOT' },
+          { code: 'ALLSKY_SFC_SW_DNI' },
+        ],
+        rows: [climRow({ ALLSKY_SFC_SW_DWN: 4.4, IMERG_PRECTOT: 1.0, ALLSKY_SFC_SW_DNI: 5.0 })],
+      }),
+    );
+    expect(w81_90).toContain('ALLSKY_SFC_SW_DWN');
+    expect(w81_90).toContain('1984');
+    expect(w81_90).not.toContain('IMERG_PRECTOT');
+    expect(w81_90).not.toContain('ALLSKY_SFC_SW_DNI');
+
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'climatology',
+            timeStandard: 'UTC',
+            startYear: 1981,
+            endYear: 1983,
+          },
+          parameters: [{ code: 'ALLSKY_SFC_SW_DWN' }],
+          rows: [climRow({ ALLSKY_SFC_SW_DWN: 4.4 })],
+        }),
+      ),
+    ).toBeUndefined();
+
+    /** Inclusive right endpoint: 1991-2001 includes 2001. */
+    const w91_01 = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2001,
+        },
+        parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }],
+        rows: [climRow({ ALLSKY_SFC_SW_DNI: 5.1 })],
+      }),
+    );
+    expect(w91_01).toContain('ALLSKY_SFC_SW_DNI');
+    expect(w91_01).toContain('2001');
+
+    /** 1984+ SRB diffuse extreme/SD twins stay quiet on 1991-2020 (not 2001+ SYN1deg). */
+    expect(
+      datasetNotices(
+        makeDataset({
+          request: {
+            temporalResolution: 'climatology',
+            timeStandard: 'UTC',
+            startYear: 1991,
+            endYear: 2020,
+          },
+          parameters: [{ code: 'ALLSKY_SFC_SW_DIFF_MAX' }, { code: 'ALLSKY_SFC_SW_DIFF_SD' }],
+          rows: [climRow({ ALLSKY_SFC_SW_DIFF_MAX: 3.2844, ALLSKY_SFC_SW_DIFF_SD: 0.0133 })],
+        }),
+      ),
+    ).toBeUndefined();
+
+    /** Omitted parameter and all-null parameter never trigger partial coverage. */
+    const allNullAndOmitted = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+        },
+        parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }, { code: 'IMERG_PRECTOT' }],
+        omittedParameters: [{ code: 'ALLSKY_SFC_SW_DNI' }],
+        rows: [climRow({ ALLSKY_SFC_SW_DNI: 5.2, IMERG_PRECTOT: null })],
+      }),
+    );
+    expect(allNullAndOmitted).toBe(
+      'No valid values for IMERG_PRECTOT in this window: NASA returned only fill values. Try another code or window. IMERG observations begin 1998-01-01.',
+    );
+  });
+
+  it('checks returned expansion members individually and composes with all-null and interim notices', () => {
+    /** Partial tilted expansion: populated member flagged, all-null member skipped, group not all-null. */
+    const tilted = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+          selection: { mode: 'parameters', parameters: ['SI_EF_TILTED_SURFACE', 'IMERG_PRECTOT'] },
+        },
+        metadata: { sources: ['SYN1DEG', 'GEOSIT'] },
+        parameters: [
+          { code: 'SI_TILTED_AVG_HORIZONTAL' },
+          { code: 'SI_TILTED_AVG_OPTIMAL' },
+          { code: 'IMERG_PRECTOT' },
+        ],
+        expansions: {
+          SI_EF_TILTED_SURFACE: ['SI_TILTED_AVG_HORIZONTAL', 'SI_TILTED_AVG_OPTIMAL'],
+        },
+        rows: [
+          climRow({
+            SI_TILTED_AVG_HORIZONTAL: 4.543,
+            SI_TILTED_AVG_OPTIMAL: null,
+            IMERG_PRECTOT: null,
+          }),
+        ],
+      }),
+    );
+    expect(tilted).toContain('SI_TILTED_AVG_HORIZONTAL');
+    expect(tilted).not.toContain('SI_TILTED_AVG_OPTIMAL');
+    expect(tilted).toContain('2001');
+    expect(tilted).toContain('IMERG observations begin 1998-01-01.');
+    expect(tilted).toContain('GEOSIT');
+  });
+
+  it('names affected locationIds in explicit climatology comparisons and skips sites where a parameter is null', () => {
+    const partialLocations = comparisonNotices({
+      request: {
+        temporalResolution: 'climatology',
+        timeStandard: 'UTC',
+        startYear: 1991,
+        endYear: 2020,
+        selection: {
+          mode: 'parameters',
+          parameters: ['ALLSKY_SFC_SW_DNI', 'IMERG_PRECTOT', 'T2M'],
+        },
+      },
+      locations: [
+        {
+          locationId: 'location_1',
+          metadata: { sources: ['MERRA2', 'SYN1DEG'] },
+          parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }, { code: 'IMERG_PRECTOT' }, { code: 'T2M' }],
+          expansions: {},
+          omittedParameters: [],
+        },
+        {
+          locationId: 'location_2',
+          metadata: { sources: ['MERRA2', 'SYN1DEG', 'IMERG'] },
+          parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }, { code: 'IMERG_PRECTOT' }, { code: 'T2M' }],
+          expansions: {},
+          omittedParameters: [],
+        },
+      ],
+      rows: [
+        climRow({
+          locationId: 'location_1',
+          ALLSKY_SFC_SW_DNI: 5.26,
+          IMERG_PRECTOT: null,
+          T2M: 12.0,
+        }),
+        climRow({
+          locationId: 'location_2',
+          ALLSKY_SFC_SW_DNI: 4.81,
+          IMERG_PRECTOT: 1.71,
+          T2M: 14.5,
+        }),
+      ],
+    });
+    expect(partialLocations).toContain('ALLSKY_SFC_SW_DNI');
+    expect(partialLocations).toContain('2001');
+    expect(partialLocations).toContain('location_1, location_2');
+    expect(partialLocations).toContain('IMERG_PRECTOT');
+    expect(partialLocations).toContain('1998');
+    expect(partialLocations).toMatch(/IMERG_PRECTOT[^;]*location_2/);
+    expect(partialLocations).not.toMatch(/IMERG_PRECTOT[^)]*location_1/);
+    expect(partialLocations).not.toContain('T2M');
+    expect(partialLocations).not.toContain('No valid values');
   });
 });

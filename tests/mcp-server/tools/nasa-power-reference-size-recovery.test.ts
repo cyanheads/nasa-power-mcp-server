@@ -70,18 +70,36 @@ it.each(['dictionary', 'configuration', 'Indicators configuration', 'observation
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.ValidationError,
-        data: { reason: 'dataset_limit', recovery: { hint: expect.any(String) } },
+        data: {
+          reason: 'dataset_limit',
+          limit: 'bodyBytes',
+          unit: 'bytes',
+          threshold: POWER_LIMITS.bodyBytes,
+          measured: expect.any(Number),
+          lowerBound: true,
+          recovery: { hint: expect.any(String) },
+        },
       },
     });
     const { error } = result.structuredContent as {
-      error: { data: { recovery: { hint: string } } };
+      error: {
+        message: string;
+        data: { measured: number; recovery: { hint: string } };
+      };
     };
+    expect(error.data.measured).toBeGreaterThan(POWER_LIMITS.bodyBytes);
+    /** Re-wrapping reference body overflows must never duplicate describePowerError lines. */
+    for (const key of ['limit', 'unit', 'threshold', 'measured', 'lowerBound']) {
+      expect(error.message.match(new RegExp(`^${key}:`, 'gm'))).toHaveLength(1);
+    }
     const hint = error.data.recovery.hint;
     const rendered = result.content
       .flatMap((block) => (block.type === 'text' ? [block.text] : []))
       .join('\n');
     expect(rendered).toContain(hint);
     expect(rendered).toContain('dataset_limit');
+    expect(rendered.match(/limit: bodyBytes/g)).toHaveLength(1);
+    expect(rendered.match(/lowerBound: true/g)).toHaveLength(1);
     expect(fetcher).toHaveBeenCalledTimes(endpoint === 'observations' ? 3 : 1);
     if (endpoint === 'observations') {
       expect(hint).toMatch(/narrow.*date window/i);

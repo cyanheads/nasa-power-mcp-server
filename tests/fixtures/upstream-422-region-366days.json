@@ -1,0 +1,4 @@
+{
+  "header": "The POWER Daily API failed to complete your request; please review the errors below and the POWER Docs (https://power.larc.nasa.gov/docs/).",
+  "messages": ["Please do not request a time period greater than 366 days."]
+}
