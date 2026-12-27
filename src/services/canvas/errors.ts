@@ -16,7 +16,7 @@ function diagnostic(error: McpError): string {
 const definitions = {
   canvas_required: [
     JsonRpcErrorCode.ConfigurationError,
-    'Re-send the request as the calls listed in the error, each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
+    'Re-send the request as the calls or splitPlan listed in the error (pass compactSplit: true for a factored splitPlan), each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
   ],
   canvas_unavailable: [
     JsonRpcErrorCode.ConfigurationError,
@@ -28,7 +28,7 @@ const definitions = {
   ],
   canvas_capacity_exhausted: [
     JsonRpcErrorCode.RateLimited,
-    'Reuse a canvas_id already returned to you, or wait for staged tables to expire before retrying.',
+    'Inspect the error details to follow any listed split calls or splitPlan (pass compactSplit: true for a factored splitPlan), omit canvas_id or use another live canvas when a table cap is reached, narrow the request when retained memory is full, or wait for staged tables to expire before retrying.',
   ],
   canvas_busy: [
     JsonRpcErrorCode.RateLimited,
@@ -45,12 +45,29 @@ const definitions = {
 } as const;
 /** Workspace failure reasons the canvas service raises. */
 export type CanvasErrorReason = keyof typeof definitions;
+
+type SplitPlanPayload = {
+  callCount: number;
+  groups: unknown[];
+  windows: unknown[];
+  skip?: unknown[];
+};
+
+function isSplitPlan(value: unknown): value is SplitPlanPayload {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.callCount === 'number' &&
+    Array.isArray(record.groups) &&
+    Array.isArray(record.windows)
+  );
+}
+
 /**
  * Create a classified failure without engine paths or private context. Supplied `data` is
  * rendered into the message too, so `content[]` carries the same facts as `error.data`. A
- * `calls` list of re-sendable request changes renders one JSON line per call, every field it
- * changes included, so a split of a hundred calls stays a hundred lines. Each call's JSON is a
- * literal, so `content[]` shows it as a code span a caller can copy without escapes.
+ * `calls` list or factored `splitPlan` renders copyable JSON literal lines so `content[]` shows
+ * each patch as an unescaped code span without leaf-by-leaf expansion.
  */
 export function canvasError(
   reason: CanvasErrorReason,
@@ -59,12 +76,40 @@ export function canvasError(
   data: Record<string, unknown> = {},
 ): McpError {
   const [code, hint] = definitions[reason];
-  const { calls, ...rest } = data;
+  const { calls, splitPlan, ...rest } = data;
   const described = describePowerError(message, rest);
-  const literals = Array.isArray(calls) ? calls.map((call) => JSON.stringify(call)) : undefined;
-  const text = literals
-    ? `${described}\n${literals.length ? literals.map((call, index) => `calls[${index}]: ${call}`).join('\n') : 'calls: []'}`
-    : described;
+  const extraLines: string[] = [];
+  const literals: string[] = [];
+  if (Array.isArray(calls)) {
+    if (!calls.length) {
+      extraLines.push('calls: []');
+    } else {
+      for (const [index, call] of calls.entries()) {
+        const literal = JSON.stringify(call);
+        literals.push(literal);
+        extraLines.push(`calls[${index}]: ${literal}`);
+      }
+    }
+  }
+  if (isSplitPlan(splitPlan)) {
+    extraLines.push(`splitPlan.callCount: ${splitPlan.callCount}`);
+    for (const [index, group] of splitPlan.groups.entries()) {
+      const literal = JSON.stringify(group);
+      literals.push(literal);
+      extraLines.push(`splitPlan.groups[${index}]: ${literal}`);
+    }
+    for (const [index, window] of splitPlan.windows.entries()) {
+      const literal = JSON.stringify(window);
+      literals.push(literal);
+      extraLines.push(`splitPlan.windows[${index}]: ${literal}`);
+    }
+    if (Array.isArray(splitPlan.skip) && splitPlan.skip.length) {
+      const skipLiteral = JSON.stringify(splitPlan.skip);
+      literals.push(skipLiteral);
+      extraLines.push(`splitPlan.skip: ${skipLiteral}`);
+    }
+  }
+  const text = extraLines.length ? `${described}\n${extraLines.join('\n')}` : described;
   const error = new McpError(
     code,
     text,
@@ -74,7 +119,7 @@ export function canvasError(
       recovery: { hint: recovery ?? hint },
       ...(code === JsonRpcErrorCode.RateLimited ? { retryable: true } : {}),
     },
-    literals && { literals },
+    literals.length ? { literals } : undefined,
   );
   serviceErrors.add(error);
   return error;

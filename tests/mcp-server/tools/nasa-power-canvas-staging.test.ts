@@ -14,6 +14,7 @@ import { getClimatologyTool } from '@/mcp-server/tools/definitions/nasa-power-ge
 import { getRegionTool } from '@/mcp-server/tools/definitions/nasa-power-get-region.tool.js';
 import { getTimeseriesTool } from '@/mcp-server/tools/definitions/nasa-power-get-timeseries.tool.js';
 import { initCanvasService } from '@/services/canvas/index.js';
+import type { SplitPlan } from '@/services/canvas/inline-split.js';
 import { initPowerService } from '@/services/power/index.js';
 import { aliasMembership } from '@/services/power/presets.js';
 import { fakePower } from '../../fake-power.js';
@@ -23,8 +24,38 @@ import { dataset, nativeFixture } from '../../services/canvas/fixture.js';
 const text = (result: Awaited<ReturnType<typeof runToolContract>>) =>
   result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n');
 
+const FAKE_TIMERS = {
+  toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as (
+    | 'setTimeout'
+    | 'clearTimeout'
+    | 'setInterval'
+    | 'clearInterval'
+    | 'Date'
+  )[],
+};
+
 async function settle<T>(promise: Promise<T>, ms = 6_000): Promise<T> {
-  await vi.advanceTimersByTimeAsync(ms);
+  let settled = false;
+  void promise.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  let remaining = ms;
+  while (!settled) {
+    if (vi.getTimerCount() > 0 && remaining > 0) {
+      const step = Math.min(2_000, remaining);
+      remaining -= step;
+      await vi.advanceTimersByTimeAsync(step);
+    } else if (vi.getTimerCount() > 0) {
+      break;
+    } else {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
   return promise;
 }
 
@@ -36,7 +67,7 @@ describe('characterization: pre-change baseline invariants', () => {
   beforeEach(async () => {
     fixture = await nativeFixture(false);
     fake = fakePower(['T2M', 'ALLSKY_SFC_SW_DWN', 'RH2M']);
-    vi.useFakeTimers();
+    vi.useFakeTimers(FAKE_TIMERS);
     source = initPowerService({
       fetch: fake.fetch,
       config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
@@ -152,7 +183,7 @@ describe('#47: canvas-count refusal lists inline-sized calls across all four pro
       maxCanvasesPerTenant: tenantCap,
     });
     fake = fakePower(['T2M', 'ALLSKY_SFC_SW_DWN']);
-    vi.useFakeTimers();
+    vi.useFakeTimers(FAKE_TIMERS);
     source = initPowerService({
       fetch: fake.fetch,
       config: { maxCanvasesPerProcess: processCap, dataframeDropEnabled: dropEnabled },
@@ -372,18 +403,112 @@ describe('#47: canvas-count refusal lists inline-sized calls across all four pro
     }
   });
 
-  it('keeps table-count canvas_capacity_exhausted refusal free of calls on oversized requests', async () => {
-    await setupCap1(false, 4, 4);
-    const first = (
-      await fixture.service.present(dataset(), undefined, fixture.ctx, 'nasa_power_get_timeseries')
-    ).dataset!;
-    for (let i = 1; i < POWER_LIMITS.tablesPerCanvas; i++)
-      await fixture.service.present(
-        dataset(),
-        first.canvas_id,
-        fixture.ctx,
-        'nasa_power_get_timeseries',
+  it.each([false, true])(
+    'keeps table-count canvas_capacity_exhausted refusal free of calls and reports counts & recovery on oversized requests (dropEnabled=%s)',
+    async (dropEnabled) => {
+      await setupCap1(dropEnabled, 4, 4);
+      const first = (
+        await fixture.service.present(
+          dataset(),
+          undefined,
+          fixture.ctx,
+          'nasa_power_get_timeseries',
+        )
+      ).dataset!;
+      for (let i = 1; i < POWER_LIMITS.tablesPerCanvas; i++)
+        await fixture.service.present(
+          dataset(),
+          first.canvas_id,
+          fixture.ctx,
+          'nasa_power_get_timeseries',
+        );
+      fixture.advance(20 * 60_000);
+      const refused = await settle(
+        runToolContract(getTimeseriesTool, {
+          temporalResolution: 'monthly',
+          latitude: 40,
+          longitude: 116,
+          startYear: 1984,
+          endYear: 2025,
+          selection: { mode: 'parameters', parameters: ['ALLSKY_SFC_SW_DWN'] },
+          canvas_id: first.canvas_id,
+        }),
       );
+      expect(refused.isError).toBe(true);
+      const { error } = refused.structuredContent as {
+        error: {
+          code: number;
+          data: {
+            reason: string;
+            retryable: boolean;
+            heldTables: number;
+            maxTables: number;
+            requiredTables: number;
+            recovery: { hint: string };
+          };
+        };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(error.data.reason).toBe('canvas_capacity_exhausted');
+      expect(error.data.retryable).toBe(true);
+      expect(error.data.heldTables).toBe(POWER_LIMITS.tablesPerCanvas);
+      expect(error.data.maxTables).toBe(POWER_LIMITS.tablesPerCanvas);
+      expect(error.data.requiredTables).toBe(1);
+      expect(error.data).not.toHaveProperty('calls');
+      expect(error.data).not.toHaveProperty('rowCount');
+      expect(error.data.recovery.hint).toContain('Omit canvas_id');
+      expect(error.data.recovery.hint).not.toMatch(/reuse a canvas_id/i);
+      if (dropEnabled) expect(error.data.recovery.hint).toContain('nasa_power_dataframe_drop');
+      else expect(error.data.recovery.hint).not.toMatch(/nasa_power_dataframe_drop|\bdrop\b/i);
+
+      const rendered = markdownText(text(refused));
+      expect(rendered).toContain('canvas_capacity_exhausted');
+      expect(rendered).toContain(`heldTables: ${POWER_LIMITS.tablesPerCanvas}`);
+      expect(rendered).toContain(`maxTables: ${POWER_LIMITS.tablesPerCanvas}`);
+      expect(rendered).toContain('requiredTables: 1');
+      expect(rendered).toContain(error.data.recovery.hint);
+
+      // Refused tool call at t+20m must not slide canvas TTL past its original expiry
+      fixture.advance(POWER_LIMITS.canvasTtlMs - 20 * 60_000 + 1);
+      await expect(
+        fixture.service.verifyCanvasToken(first.canvas_id, fixture.ctx),
+      ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+      await expect(
+        fixture.service.describe(first.canvas_id, {}, fixture.ctx),
+      ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+    },
+  );
+
+  it('surfaces retained-byte refusal on both structuredContent and content[] without sliding canvas TTL', async () => {
+    await setupCap1(false, 4, 4);
+    const sized = (targetBytes: number) => {
+      const base = dataset(1);
+      const template = { ...base.rows[0]!, label: 'x'.repeat(24_000) };
+      const perRow = Buffer.byteLength(JSON.stringify(template)) + 1;
+      const count = Math.max(1, Math.floor(targetBytes / perRow));
+      return {
+        ...base,
+        rows: Array.from({ length: count }, (_, index) => ({
+          ...template,
+          periodKey: String(index),
+        })),
+      };
+    };
+    const chunkA = sized(31_000_000);
+    const chunkB = sized(31_000_000);
+    const c1 = (
+      await fixture.service.present(chunkA, undefined, fixture.ctx, 'nasa_power_get_timeseries')
+    ).dataset!;
+    await fixture.service.present(chunkB, c1.canvas_id, fixture.ctx, 'nasa_power_get_timeseries');
+    const heldSoFar =
+      Buffer.byteLength(JSON.stringify(chunkA.rows)) +
+      Buffer.byteLength(JSON.stringify(chunkB.rows));
+    const filler = sized(POWER_LIMITS.tenantRetainedBytes - heldSoFar - 5_000);
+    await fixture.service.present(filler, c1.canvas_id, fixture.ctx, 'nasa_power_get_timeseries');
+    const c1Retained = heldSoFar + Buffer.byteLength(JSON.stringify(filler.rows));
+    const preCallExpiry = (await fixture.service.describe(c1.canvas_id, {}, fixture.ctx)).expiresAt;
+
+    fixture.advance(20 * 60_000);
     const refused = await settle(
       runToolContract(getTimeseriesTool, {
         temporalResolution: 'monthly',
@@ -392,14 +517,55 @@ describe('#47: canvas-count refusal lists inline-sized calls across all four pro
         startYear: 1984,
         endYear: 2025,
         selection: { mode: 'parameters', parameters: ['ALLSKY_SFC_SW_DWN'] },
-        canvas_id: first.canvas_id,
+        canvas_id: c1.canvas_id,
       }),
     );
     expect(refused.isError).toBe(true);
-    const { error } = refused.structuredContent as { error: { data: Record<string, unknown> } };
-    expect(error.data.reason).toBe('canvas_capacity_exhausted');
-    expect(error.data).not.toHaveProperty('calls');
-    expect(error.data).not.toHaveProperty('rowCount');
+    const { error } = refused.structuredContent as {
+      error: {
+        code: number;
+        data: {
+          reason: string;
+          retryable: boolean;
+          scope: string;
+          limitBytes: number;
+          requiredBytes: number;
+          canvasRetainedBytes: number;
+          canvasExpiresAt: string;
+          recovery: { hint: string };
+        };
+      };
+    };
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).toMatchObject({
+      reason: 'canvas_capacity_exhausted',
+      retryable: true,
+      scope: 'tenant',
+      limitBytes: POWER_LIMITS.tenantRetainedBytes,
+      canvasRetainedBytes: c1Retained,
+    });
+    expect(error.data.requiredBytes).toBeGreaterThan(5_000);
+    expect(error.data.canvasExpiresAt).toBe(preCallExpiry);
+    expect(error.data.recovery.hint).not.toMatch(
+      /reuse a canvas_id|omit canvas_id|nasa_power_dataframe_drop/i,
+    );
+
+    const rendered = markdownText(text(refused));
+    expect(rendered).toContain('scope: tenant');
+    expect(rendered).toContain(`limitBytes: ${POWER_LIMITS.tenantRetainedBytes}`);
+    expect(rendered).toContain(`requiredBytes: ${error.data.requiredBytes}`);
+    expect(rendered).toContain(`canvasRetainedBytes: ${c1Retained}`);
+    expect(rendered).toContain(`canvasExpiresAt: ${error.data.canvasExpiresAt}`);
+    expect(rendered).toContain(error.data.recovery.hint);
+
+    // Canvas still expires on its original schedule (t0 + canvasTtlMs), proving neither verify nor refusal slid TTL
+    fixture.advance(POWER_LIMITS.canvasTtlMs - 20 * 60_000 + 1);
+    await expect(
+      fixture.service.verifyCanvasToken(c1.canvas_id, fixture.ctx),
+    ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+    await expect(fixture.service.describe(c1.canvas_id, {}, fixture.ctx)).rejects.toMatchObject({
+      data: { reason: 'canvas_not_found' },
+    });
   });
 });
 
@@ -411,7 +577,7 @@ describe('#55: explicit canvas_id pre-fetch verification and inline staging acro
   beforeEach(async () => {
     fixture = await nativeFixture(true, { ttlMs: 60_000, absoluteCapMs: 120_000 });
     fake = fakePower(['T2M', 'ALLSKY_SFC_SW_DWN', 'RH2M']);
-    vi.useFakeTimers();
+    vi.useFakeTimers(FAKE_TIMERS);
     source = initPowerService({
       fetch: (input) => fake.fetch(input),
       config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: true },
@@ -759,5 +925,281 @@ describe('fold-ins: retryable upstream_rate_limited and updated schema descripti
     ]) {
       expect(def.enrichment?.notice, `${def.name} enrichment.notice`).toBeDefined();
     }
+  });
+
+  it('declares accurate general canvas_capacity_exhausted recovery without self-reuse or disabled drop tool on all four producing tools (#60)', () => {
+    for (const def of [
+      getTimeseriesTool,
+      getClimatologyTool,
+      getRegionTool,
+      compareLocationsTool,
+    ]) {
+      const entry = def.errors?.find((e) => e.reason === 'canvas_capacity_exhausted');
+      expect(entry, def.name).toBeDefined();
+      expect(entry?.retryable, `${def.name} canvas_capacity_exhausted retryable`).toBe(true);
+      expect(entry?.recovery, def.name).not.toMatch(/reuse a canvas_id/i);
+      expect(entry?.recovery, def.name).not.toContain('nasa_power_dataframe_drop');
+      expect(entry?.recovery, def.name).toContain('omit canvas_id');
+      expect(entry?.recovery, def.name).toMatch(/narrow/i);
+      expect(entry?.recovery, def.name).toMatch(/expire/i);
+    }
+  });
+});
+
+describe('#58: compactSplit on canvas-count refusals, producer wiring, and reservation atomicity', () => {
+  let fixture: Awaited<ReturnType<typeof nativeFixture>>;
+  let source: ReturnType<typeof initPowerService>;
+  let fake: ReturnType<typeof fakePower>;
+
+  const expandSplitPlan = (plan: SplitPlan): Record<string, unknown>[] => {
+    const skipped = new Set((plan.skip ?? []).map(([g, w]) => `${g}:${w}`));
+    const out: Record<string, unknown>[] = [];
+    for (let gi = 0; gi < plan.groups.length; gi++) {
+      for (let wi = 0; wi < plan.windows.length; wi++) {
+        if (skipped.has(`${gi}:${wi}`)) continue;
+        out.push({ ...plan.groups[gi], ...plan.windows[wi] });
+      }
+    }
+    expect(out).toHaveLength(plan.callCount);
+    return out;
+  };
+
+  afterEach(async () => {
+    source?.dispose();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    await fixture?.close();
+  });
+
+  it('returns factored splitPlan on canvas-count canvas_capacity_exhausted for region and 11-site deferred comparison without duckdb advice', async () => {
+    fixture = await nativeFixture(true, { maxCanvasesPerProcess: 4, maxCanvasesPerTenant: 1 });
+    fake = fakePower([
+      'T2M',
+      'ALLSKY_SFC_SW_DWN',
+      'ALLSKY_SFC_SW_DNI',
+      'ALLSKY_SFC_SW_DIFF',
+      'ALLSKY_KT',
+    ]);
+    vi.useFakeTimers(FAKE_TIMERS);
+    source = initPowerService({
+      fetch: fake.fetch,
+      config: { maxCanvasesPerProcess: 4, dataframeDropEnabled: true },
+    });
+    await fixture.service.present(dataset(), undefined, fixture.ctx, 'nasa_power_get_timeseries');
+
+    // Daily region tiled refusal with compactSplit: true
+    const regArgs = {
+      temporalResolution: 'daily' as const,
+      latitudeMin: 40,
+      latitudeMax: 50,
+      longitudeMin: -125,
+      longitudeMax: -115,
+      startDate: '2024-01-01',
+      endDate: '2024-01-03',
+      parameter: 'T2M',
+    };
+    const fullReg = await settle(runToolContract(getRegionTool, regArgs));
+    const fullRegCalls = (
+      fullReg.structuredContent as { error: { data: { calls: Record<string, unknown>[] } } }
+    ).error.data.calls;
+    const compactReg = await settle(
+      runToolContract(getRegionTool, { ...regArgs, compactSplit: true }),
+    );
+    expect(compactReg.isError).toBe(true);
+    const regErr = (
+      compactReg.structuredContent as {
+        error: {
+          data: {
+            reason: string;
+            retryable: boolean;
+            calls?: unknown;
+            splitPlan: SplitPlan;
+            recovery: { hint: string };
+          };
+        };
+      }
+    ).error.data;
+    expect(regErr.reason).toBe('canvas_capacity_exhausted');
+    expect(regErr.retryable).toBe(true);
+    expect(regErr.calls).toBeUndefined();
+    expect(regErr.recovery.hint).toContain('splitPlan.groups');
+    expect(regErr.recovery.hint).toContain('drop all tables from a canvas');
+    expect(regErr.recovery.hint).not.toContain('CANVAS_PROVIDER_TYPE=duckdb');
+    const expandedReg = expandSplitPlan(regErr.splitPlan);
+    expect(expandedReg).toEqual(fullRegCalls);
+    const renderedReg = markdownText(text(compactReg));
+    expect(renderedReg).toContain(`splitPlan.callCount: ${fullRegCalls.length}`);
+    for (const group of regErr.splitPlan.groups)
+      expect(text(compactReg)).toContain(`\`${JSON.stringify(group)}\``);
+
+    // 11-site deferred default solar_pv climatology comparison on canvas-count exhaustion (#58 + #65)
+    const sites = Array.from({ length: 11 }, (_, i) => ({
+      latitude: 30 + i,
+      longitude: -100 - i,
+      label: `site ${i + 1}`,
+    }));
+    const cmpArgs = { locations: sites };
+    const fullCmp = await settle(runToolContract(compareLocationsTool, cmpArgs), 35_000);
+    const fullCmpCalls = (
+      fullCmp.structuredContent as { error: { data: { calls: Record<string, unknown>[] } } }
+    ).error.data.calls;
+    expect(fullCmpCalls.length).toBeGreaterThan(1);
+    const compactCmp = await settle(
+      runToolContract(compareLocationsTool, { ...cmpArgs, compactSplit: true }),
+      35_000,
+    );
+    const cmpErr = (
+      compactCmp.structuredContent as {
+        error: {
+          data: {
+            reason: string;
+            calls?: unknown;
+            splitPlan: SplitPlan;
+            deferredLocations: unknown[];
+            recovery: { hint: string };
+          };
+        };
+      }
+    ).error.data;
+    expect(cmpErr.reason).toBe('canvas_capacity_exhausted');
+    expect(cmpErr.calls).toBeUndefined();
+    expect(cmpErr.deferredLocations).toStrictEqual(sites.slice(9));
+    expect(cmpErr.recovery.hint).toContain('Input locations 10–11 were not compared');
+    expect(cmpErr.recovery.hint).not.toContain('CANVAS_PROVIDER_TYPE=duckdb');
+    const expandedCmp = expandSplitPlan(cmpErr.splitPlan);
+    expect(expandedCmp).toEqual(fullCmpCalls);
+    for (const call of expandedCmp) {
+      const res = await settle(
+        runToolContract(compareLocationsTool, { ...cmpArgs, ...call }),
+        35_000,
+      );
+      expect(res.isError).not.toBe(true);
+      expect(res.structuredContent).toMatchObject({ dataset: null });
+    }
+  });
+
+  it('strips compactSplit from request echoes and normalizes boolean/string/blank/null inputs across all four producers', async () => {
+    fixture = await nativeFixture(false);
+    fake = fakePower(['T2M', 'ALLSKY_SFC_SW_DWN']);
+    vi.useFakeTimers(FAKE_TIMERS);
+    source = initPowerService({
+      fetch: fake.fetch,
+      config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+    });
+
+    const producers = [
+      {
+        def: getTimeseriesTool,
+        base: {
+          temporalResolution: 'daily',
+          latitude: 47.6,
+          longitude: -122.3,
+          startDate: '2024-01-01',
+          endDate: '2024-01-02',
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        },
+      },
+      {
+        def: getClimatologyTool,
+        base: {
+          latitude: 42.02,
+          longitude: -93.62,
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        },
+      },
+      {
+        def: getRegionTool,
+        base: {
+          temporalResolution: 'climatology',
+          latitudeMin: 40,
+          latitudeMax: 42,
+          longitudeMin: -122,
+          longitudeMax: -120,
+          parameter: 'ALLSKY_SFC_SW_DWN',
+        },
+      },
+      {
+        def: compareLocationsTool,
+        base: {
+          temporalResolution: 'climatology',
+          locations: [
+            { latitude: 40, longitude: -100, label: 'a' },
+            { latitude: 42, longitude: -100, label: 'b' },
+          ],
+          selection: { mode: 'parameters', parameters: ['T2M'] },
+        },
+      },
+    ];
+
+    const runRaw = (def: Parameters<typeof runToolContract>[0], input: unknown) =>
+      runToolContract(def, input as never);
+    for (const { def, base } of producers) {
+      expect(def.description, def.name).toContain('compactSplit');
+      expect(def.errors?.find((e) => e.reason === 'canvas_required')?.recovery, def.name).toContain(
+        'compactSplit',
+      );
+      expect(
+        def.errors?.find((e) => e.reason === 'canvas_capacity_exhausted')?.recovery,
+        def.name,
+      ).toContain('compactSplit');
+
+      for (const val of [true, false, 'true', 'false', '', null]) {
+        const res = await settle(runRaw(def, { ...base, compactSplit: val }));
+        expect(res.isError, `${def.name} compactSplit=${JSON.stringify(val)}`).not.toBe(true);
+        const sc = res.structuredContent as { request: Record<string, unknown> };
+        expect(sc.request, def.name).not.toHaveProperty('compactSplit');
+      }
+
+      const invalid = await runRaw(def, { ...base, compactSplit: ' ' });
+      expect(invalid.isError, `${def.name} whitespace compactSplit`).toBe(true);
+      expect(invalid.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+    }
+
+    // Staged call also strips compactSplit from provenance envelope
+    const staged = await settle(
+      runRaw(getTimeseriesTool, {
+        temporalResolution: 'monthly',
+        latitude: 40,
+        longitude: 116,
+        startYear: 1984,
+        endYear: 2025,
+        selection: { mode: 'parameters', parameters: ['ALLSKY_SFC_SW_DWN'] },
+        compactSplit: true,
+      }),
+    );
+    expect(staged.isError).not.toBe(true);
+    const stagedOut = staged.structuredContent as {
+      request: Record<string, unknown>;
+      dataset: { canvas_id: string; table: string };
+    };
+    expect(stagedOut.request).not.toHaveProperty('compactSplit');
+    const described = await fixture.service.describe(
+      stagedOut.dataset.canvas_id,
+      { table: stagedOut.dataset.table },
+      fixture.ctx,
+    );
+    expect(described.tables[0]?.provenance.envelope.request).not.toHaveProperty('compactSplit');
+  });
+
+  it('keeps canvas-count reservation atomic across concurrent oversized staging calls', async () => {
+    fixture = await nativeFixture(false, { maxCanvasesPerProcess: 1, maxCanvasesPerTenant: 1 });
+    const [a, b] = await Promise.allSettled([
+      fixture.service.present(dataset(), undefined, fixture.ctx, 'nasa_power_get_timeseries', {
+        compactSplit: true,
+      }),
+      fixture.service.present(dataset(), undefined, fixture.ctx, 'nasa_power_get_timeseries', {
+        compactSplit: true,
+      }),
+    ]);
+    const fulfilled = [a, b].filter((r) => r.status === 'fulfilled');
+    const rejected = [a, b].filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({
+      data: { reason: 'canvas_capacity_exhausted' },
+    });
+    expect(fixture.canvas.countForTenant(fixture.ctx)).toBe(1);
   });
 });

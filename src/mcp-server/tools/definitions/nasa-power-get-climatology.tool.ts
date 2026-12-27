@@ -14,13 +14,19 @@ import { PointOutputSchema, presentPoint } from './point-contracts.js';
 export const getClimatologyTool = tool('nasa_power_get_climatology', {
   title: 'Get NASA POWER climatology',
   description:
-    'Retrieve complete monthly and annual climatology at latitude/longitude. Optionally supply both startYear and endYear, covering at least two calendar years; omitted years use the source product range. Use nasa_power_list_reference for presets and tilted solar aliases. Small profiles remain inline unless a live canvas_id is supplied under DuckDB, in which case they stage onto that canvas too; larger profiles return a complete table handle and bounded preview, preserving orientation text. Oversized summaries stage as summaryDataset with exact summaryCount, queried in summaryIndex order.',
+    'Retrieve complete monthly and annual climatology at latitude/longitude. Optionally supply both startYear and endYear, covering at least two calendar years; omitted years use the source product range. Use nasa_power_list_reference for presets and tilted solar aliases. Small profiles remain inline unless a live canvas_id is supplied under DuckDB, in which case they stage onto that canvas too; larger profiles return a complete table handle and bounded preview, preserving orientation text. Oversized summaries stage as summaryDataset with exact summaryCount, queried in summaryIndex order. Pass compactSplit: true to receive a compact factored splitPlan instead of repeating shared fields in split refusals.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: PowerRequestSchema.options[3].omit({ temporalResolution: true }).extend({
     canvas_id: optionalBlank(
       CanvasIdSchema.optional(),
       'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting profiles onto that canvas for SQL joins',
     ),
+    compactSplit: z
+      .boolean()
+      .optional()
+      .describe(
+        'When true and an oversized refusal includes a split, return a factored splitPlan (groups, windows, optional skip, and callCount) instead of full calls',
+      ),
   }),
   output: PointOutputSchema.extend({
     request: NormalizedClimatologyRequestSchema.describe(
@@ -32,7 +38,7 @@ export const getClimatologyTool = tool('nasa_power_get_climatology', {
       .string()
       .optional()
       .describe(
-        'Non-fatal guidance, such as UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
+        'Non-fatal guidance, such as partial climatology coverage when a parameter starts after startYear, UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
       ),
   },
   errors: [
@@ -41,7 +47,7 @@ export const getClimatologyTool = tool('nasa_power_get_climatology', {
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'Oversized observations or summaries require an enabled workspace',
       recovery:
-        'Re-send the request as the calls listed in the error, each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
+        'Re-send the request as the calls or splitPlan listed in the error (pass compactSplit: true for a factored splitPlan), each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
       thrownBy: 'service',
     },
     {
@@ -113,7 +119,7 @@ export const getClimatologyTool = tool('nasa_power_get_climatology', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Complete data exceeds a bounded workload limit',
       recovery:
-        'Narrow the date window, region, selected parameters, or location count and retry the producing tool.',
+        'Select fewer parameters (or replace broad alias expansions with specific parameter codes) based on the reported limit and measured size, then retry nasa_power_get_climatology.',
       thrownBy: 'service',
     },
     {
@@ -130,7 +136,7 @@ export const getClimatologyTool = tool('nasa_power_get_climatology', {
       code: JsonRpcErrorCode.RateLimited,
       when: 'Canvas count, table or retained staging capacity is exhausted',
       recovery:
-        'Reuse a canvas_id already returned to you, or wait for staged tables to expire before retrying.',
+        'Inspect the error details to follow any listed split calls or splitPlan (pass compactSplit: true for a factored splitPlan), omit canvas_id or use another live canvas when a table cap is reached, narrow the request when retained memory is full, or wait for staged tables to expire before retrying.',
       thrownBy: 'service',
       retryable: true,
     },
@@ -144,12 +150,13 @@ export const getClimatologyTool = tool('nasa_power_get_climatology', {
     },
   ],
   async handler(input, ctx) {
-    const { canvas_id, ...request } = input;
+    const { canvas_id, compactSplit, ...request } = input;
     const output = await presentPoint(
       { ...request, temporalResolution: 'climatology' },
       canvas_id,
       ctx,
       'nasa_power_get_climatology',
+      compactSplit,
     );
     return {
       ...output,

@@ -487,8 +487,15 @@ it.each([true, false])(
       const result = await settle(run(wideArgs));
       expect(result.structuredContent).toMatchObject({
         error: {
-          message: 'Scientific metadata exceeds the complete response budget.',
-          data: { reason: 'dataset_limit' },
+          message: expect.stringContaining(
+            'Scientific metadata exceeds the complete response budget.',
+          ),
+          data: {
+            reason: 'dataset_limit',
+            limit: 'inlineCharacters',
+            unit: 'characters',
+            threshold: 40_000,
+          },
         },
       });
       expect(text(result)).toContain('dataset_limit');

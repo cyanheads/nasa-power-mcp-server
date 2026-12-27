@@ -45,14 +45,28 @@ export const SummaryDatasetsSchema = z.object({
 export type ScientificColumn = ColumnSchema &
   Partial<Pick<ParameterMetadata, 'units' | 'valueKind'>>;
 /** Provenance belongs to a single tenant, token and table. */
-export const ProvenanceSchema = z.object({
-  sourceTool: z.string().describe('Tool that staged this dataset'),
-  envelope: z
-    .record(z.string(), JsonValueSchema)
-    .describe('Complete scientific envelope excluding observation rows'),
-  createdAt: z.string().describe('Table creation timestamp'),
-});
+export const ProvenanceSchema = z
+  .strictObject({
+    sourceTool: z.string().describe('Tool that staged this dataset'),
+    envelope: z
+      .record(z.string(), JsonValueSchema)
+      .describe('Complete scientific envelope excluding observation rows'),
+    createdAt: z.string().describe('Table creation timestamp'),
+  })
+  .describe('Full scientific provenance staged with this table');
 export type Provenance = z.infer<typeof ProvenanceSchema>;
+/** Compact provenance referencing the canonical sibling table from the same producing call. */
+export const CompactProvenanceSchema = z
+  .strictObject({
+    sourceTool: z.string().describe('Tool that staged this dataset'),
+    createdAt: z.string().describe('Table creation timestamp'),
+    sameAs: z
+      .string()
+      .describe('Canvas-local table in this response carrying the full provenance envelope'),
+  })
+  .describe('Reference to full provenance on a sibling table from the same producing call');
+export type CompactProvenance = z.infer<typeof CompactProvenanceSchema>;
+export type DescribedProvenance = Provenance | CompactProvenance;
 /** Real native types and current framework TTL annotations. */
 export const DescribedTableSchema = z
   .object({
@@ -74,7 +88,11 @@ export const DescribedTableSchema = z
           .describe('One native column with its scientific interpretation'),
       )
       .describe('Actual schema with source interpretation'),
-    provenance: ProvenanceSchema.describe('Original scientific provenance'),
+    provenance: z
+      .union([ProvenanceSchema, CompactProvenanceSchema])
+      .describe(
+        'Original scientific provenance, or a sameAs reference to a sibling table when compactProvenance is true on a whole-canvas listing',
+      ),
   })
   .describe('One staged table and its source provenance');
 export const DescribeResultSchema = z.object({
@@ -82,6 +100,18 @@ export const DescribeResultSchema = z.object({
   expiresAt: z.string().describe('Current canvas expiry'),
   tables: z.array(DescribedTableSchema).describe('Only tables within the supplied canvas'),
 });
+export type DescribedTable<P extends DescribedProvenance = DescribedProvenance> = Omit<
+  z.infer<typeof DescribedTableSchema>,
+  'provenance'
+> & {
+  provenance: P;
+};
+export type DescribeResult<P extends DescribedProvenance = DescribedProvenance> = Omit<
+  z.infer<typeof DescribeResultSchema>,
+  'tables'
+> & {
+  tables: DescribedTable<P>[];
+};
 export const QueryResultSchema = z.object({
   canvas_id: z.string().describe('Explicit canvas capability token'),
   columns: z.array(z.string()).describe('Projected SQL column names'),

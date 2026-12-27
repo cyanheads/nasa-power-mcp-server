@@ -21,17 +21,32 @@ const regionCanvasId = optionalBlank(
   CanvasIdSchema.optional(),
   'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting regions onto that canvas for SQL joins',
 );
+const regionCompactSplit = z
+  .boolean()
+  .optional()
+  .describe(
+    'When true and an oversized refusal includes a split, return a factored splitPlan (groups, windows, optional skip, and callCount) instead of full calls',
+  );
 
 /** Retrieve one parameter across the complete returned native grid. */
 export const getRegionTool = tool('nasa_power_get_region', {
   title: 'Get NASA POWER region',
   description:
-    'Retrieve one parameter over ordered latitude/longitude bounds spanning 2–10 degrees per axis, at daily, monthly or climatology resolution. Regional climatology uses the precomputed source period and accepts no year fields; use nasa_power_get_climatology for custom years at a point. Split antimeridian regions into separate calls. Returns cell identities and separate per-period equal-weight cell statistics, not area-weighted estimates. Oversized observations and summaries, or any call supplying a live canvas_id under DuckDB, stage completely with SQL handles; query summaryDataset in summaryIndex order.',
+    'Retrieve one parameter over ordered latitude/longitude bounds spanning 2–10 degrees per axis, at daily, monthly or climatology resolution. Regional climatology uses the precomputed source period and accepts no year fields; use nasa_power_get_climatology for custom years at a point. Split antimeridian regions into separate calls. Returns cell identities and separate per-period equal-weight cell statistics, not area-weighted estimates. Oversized observations and summaries, or any call supplying a live canvas_id under DuckDB, stage completely with SQL handles; query summaryDataset in summaryIndex order. Pass compactSplit: true to receive a compact factored splitPlan instead of repeating bounds across split refusals.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.discriminatedUnion('temporalResolution', [
-    RegionRequestSchema.options[0].extend({ canvas_id: regionCanvasId }),
-    RegionRequestSchema.options[1].extend({ canvas_id: regionCanvasId }),
-    RegionRequestSchema.options[2].extend({ canvas_id: regionCanvasId }),
+    RegionRequestSchema.options[0].extend({
+      canvas_id: regionCanvasId,
+      compactSplit: regionCompactSplit,
+    }),
+    RegionRequestSchema.options[1].extend({
+      canvas_id: regionCanvasId,
+      compactSplit: regionCompactSplit,
+    }),
+    RegionRequestSchema.options[2].extend({
+      canvas_id: regionCanvasId,
+      compactSplit: regionCompactSplit,
+    }),
   ]),
   output: RegionalDatasetSchema.extend({
     rowCount: z.number().int().describe('Exact full normalized observation count'),
@@ -84,7 +99,7 @@ export const getRegionTool = tool('nasa_power_get_region', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'NASA rejects the scientific request or reference lookup',
       recovery:
-        'Inspect the returned NASA messages, then use nasa_power_list_reference topic coverage or nasa_power_search_parameters to revise the request.',
+        'Inspect the returned NASA messages (daily regional requests cover at most 366 days per call), then use nasa_power_list_reference topic coverage or nasa_power_search_parameters to revise the request.',
       thrownBy: 'service',
     },
     {
@@ -109,7 +124,7 @@ export const getRegionTool = tool('nasa_power_get_region', {
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'Oversized observations or summaries require an enabled workspace',
       recovery:
-        'Re-send the request as the calls listed in the error, each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
+        'Re-send the request as the calls or splitPlan listed in the error (pass compactSplit: true for a factored splitPlan), each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
       thrownBy: 'service',
     },
     {
@@ -134,7 +149,7 @@ export const getRegionTool = tool('nasa_power_get_region', {
       code: JsonRpcErrorCode.RateLimited,
       when: 'Canvas count, table or retained staging capacity is exhausted',
       recovery:
-        'Reuse a canvas_id already returned to you, or wait for staged tables to expire before retrying.',
+        'Inspect the error details to follow any listed split calls or splitPlan (pass compactSplit: true for a factored splitPlan), omit canvas_id or use another live canvas when a table cap is reached, narrow the request when retained memory is full, or wait for staged tables to expire before retrying.',
       thrownBy: 'service',
       retryable: true,
     },
@@ -159,12 +174,12 @@ export const getRegionTool = tool('nasa_power_get_region', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The complete native-grid dataset exceeds workload bounds',
       recovery:
-        'Narrow the date window, region, selected parameters, or location count and retry the producing tool.',
+        'Narrow the date window or use a smaller latitude/longitude bounding box based on the reported limit and measured size, then retry nasa_power_get_region.',
       thrownBy: 'service',
     },
   ],
   async handler(input, ctx) {
-    const { canvas_id, ...request } = input;
+    const { canvas_id, compactSplit, ...request } = input;
     const normalized = normalizeDateWindow(request);
     const aliasNotice = rewriteAliasedParameters(
       [normalized.parameter],
@@ -189,6 +204,7 @@ export const getRegionTool = tool('nasa_power_get_region', {
         lease,
         dataNotice,
         dataNotice,
+        compactSplit,
       );
     });
   },

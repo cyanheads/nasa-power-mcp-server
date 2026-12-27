@@ -10,17 +10,32 @@ const timeseriesCanvasId = optionalBlank(
   CanvasIdSchema.optional(),
   'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting results onto that canvas for SQL joins',
 );
+const timeseriesCompactSplit = z
+  .boolean()
+  .optional()
+  .describe(
+    'When true and an oversized refusal includes a split, return a factored splitPlan (groups, windows, optional skip, and callCount) instead of full calls',
+  );
 
 /** Retrieve source observations with complete scientific provenance. */
 export const getTimeseriesTool = tool('nasa_power_get_timeseries', {
   title: 'Get NASA POWER timeseries',
   description:
-    'Retrieve complete hourly, daily or monthly observations at latitude/longitude. Hourly and daily require startDate/endDate; monthly requires startYear/endYear. Use nasa_power_search_parameters for codes and nasa_power_list_reference for presets. Large results, or any call supplying a live canvas_id under DuckDB, stage a full-table handle; oversized summaries stage as summaryDataset with exact summaryCount, queried in summaryIndex order.',
+    'Retrieve complete hourly, daily or monthly observations at latitude/longitude. Hourly and daily require startDate/endDate; monthly requires startYear/endYear. Use nasa_power_search_parameters for codes and nasa_power_list_reference for presets. Large results, or any call supplying a live canvas_id under DuckDB, stage a full-table handle; oversized summaries stage as summaryDataset with exact summaryCount, queried in summaryIndex order. Pass compactSplit: true to receive a compact factored splitPlan instead of repeating shared fields in split refusals.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.discriminatedUnion('temporalResolution', [
-    PowerRequestSchema.options[0].extend({ canvas_id: timeseriesCanvasId }),
-    PowerRequestSchema.options[1].extend({ canvas_id: timeseriesCanvasId }),
-    PowerRequestSchema.options[2].extend({ canvas_id: timeseriesCanvasId }),
+    PowerRequestSchema.options[0].extend({
+      canvas_id: timeseriesCanvasId,
+      compactSplit: timeseriesCompactSplit,
+    }),
+    PowerRequestSchema.options[1].extend({
+      canvas_id: timeseriesCanvasId,
+      compactSplit: timeseriesCompactSplit,
+    }),
+    PowerRequestSchema.options[2].extend({
+      canvas_id: timeseriesCanvasId,
+      compactSplit: timeseriesCompactSplit,
+    }),
   ]),
   output: PointOutputSchema,
   enrichment: {
@@ -68,7 +83,7 @@ export const getTimeseriesTool = tool('nasa_power_get_timeseries', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'NASA rejects the scientific request',
       recovery:
-        'Inspect the returned NASA messages, then use nasa_power_list_reference topic coverage or nasa_power_search_parameters to revise the request.',
+        'Inspect the returned NASA messages (hourly JSON requests cover roughly 300,000 values of parameters × hours per call), then use nasa_power_list_reference topic coverage or nasa_power_search_parameters to revise the request.',
       thrownBy: 'service',
     },
     {
@@ -93,7 +108,7 @@ export const getTimeseriesTool = tool('nasa_power_get_timeseries', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Complete data exceeds a bounded workload limit',
       recovery:
-        'Narrow the date window, region, selected parameters, or location count and retry the producing tool.',
+        'Narrow the date window or select fewer parameters based on the reported limit and measured size, then retry nasa_power_get_timeseries.',
       thrownBy: 'service',
     },
     {
@@ -110,7 +125,7 @@ export const getTimeseriesTool = tool('nasa_power_get_timeseries', {
       code: JsonRpcErrorCode.RateLimited,
       when: 'Canvas count, table or retained staging capacity is exhausted',
       recovery:
-        'Reuse a canvas_id already returned to you, or wait for staged tables to expire before retrying.',
+        'Inspect the error details to follow any listed split calls or splitPlan (pass compactSplit: true for a factored splitPlan), omit canvas_id or use another live canvas when a table cap is reached, narrow the request when retained memory is full, or wait for staged tables to expire before retrying.',
       thrownBy: 'service',
       retryable: true,
     },
@@ -127,7 +142,7 @@ export const getTimeseriesTool = tool('nasa_power_get_timeseries', {
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'Oversized observations or summaries require an enabled workspace',
       recovery:
-        'Re-send the request as the calls listed in the error, each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
+        'Re-send the request as the calls or splitPlan listed in the error (pass compactSplit: true for a factored splitPlan), each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
       thrownBy: 'service',
     },
     {
@@ -140,8 +155,8 @@ export const getTimeseriesTool = tool('nasa_power_get_timeseries', {
     },
   ],
   handler(input, ctx) {
-    const { canvas_id, ...request } = input;
-    return presentPoint(request, canvas_id, ctx, 'nasa_power_get_timeseries');
+    const { canvas_id, compactSplit, ...request } = input;
+    return presentPoint(request, canvas_id, ctx, 'nasa_power_get_timeseries', compactSplit);
   },
   format: formatFaithfully,
 });

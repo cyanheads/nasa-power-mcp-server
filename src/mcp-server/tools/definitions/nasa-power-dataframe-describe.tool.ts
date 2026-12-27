@@ -8,7 +8,7 @@ import { DescribeResultSchema, getCanvasService } from '@/services/canvas/index.
 export const dataframeDescribeTool = tool('nasa_power_dataframe_describe', {
   title: 'Describe staged POWER tables',
   description:
-    'Inspect table schemas, physical units and original scientific provenance within a canvas_id returned by a producing POWER tool. Tokens are process-local capabilities; only the supplied canvas is inspected.',
+    'Inspect table schemas, physical units and original scientific provenance within a canvas_id returned by a producing POWER tool. Set compactProvenance to true on whole-canvas listings to emit full provenance once per producing call and reference it via sameAs on sibling summary tables. Tokens are process-local capabilities; only the supplied canvas is inspected.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     canvas_id: CanvasIdSchema.describe('Canvas token returned by a producing POWER tool'),
@@ -16,6 +16,12 @@ export const dataframeDescribeTool = tool('nasa_power_dataframe_describe', {
       .string()
       .optional()
       .describe('One table name from a producing response; omit to inspect this canvas'),
+    compactProvenance: z
+      .boolean()
+      .default(false)
+      .describe(
+        'When true on a whole-canvas listing (table omitted), emit full provenance once per producing call and reference it via sameAs on sibling tables; ignored when table is specified',
+      ),
   }),
   output: DescribeResultSchema,
   errors: [
@@ -53,6 +59,12 @@ export const dataframeDescribeTool = tool('nasa_power_dataframe_describe', {
     },
   ],
   handler: (input, ctx) =>
-    getCanvasService().describe(input.canvas_id, input.table ? { table: input.table } : {}, ctx),
+    getCanvasService().describe(
+      input.canvas_id,
+      input.table
+        ? { table: input.table, compactProvenance: input.compactProvenance }
+        : { compactProvenance: input.compactProvenance },
+      ctx,
+    ),
   format: formatFaithfully,
 });

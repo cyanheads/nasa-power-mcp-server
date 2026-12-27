@@ -1,11 +1,22 @@
 /** @fileoverview Real dataframe handlers and both response surfaces. @module tests/mcp-server/tools/nasa-power-dataframe */
+import { readFile } from 'node:fs/promises';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ComparisonOutputSchema } from '@/mcp-server/tools/definitions/comparison-contracts.js';
 import { dataframeDescribeTool } from '@/mcp-server/tools/definitions/nasa-power-dataframe-describe.tool.js';
 import { dataframeDropTool } from '@/mcp-server/tools/definitions/nasa-power-dataframe-drop.tool.js';
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/nasa-power-dataframe-query.tool.js';
+import { markdownText } from '../../markdown-text.js';
 import { dataset, nativeFixture } from '../../services/canvas/fixture.js';
+
+async function capturedComparison() {
+  return ComparisonOutputSchema.omit({ rowCount: true, dataset: true }).parse(
+    JSON.parse(
+      await readFile(new URL('../../fixtures/comparison-full.json', import.meta.url), 'utf8'),
+    ),
+  );
+}
 
 describe('dataframe tool contract', () => {
   let fixture: Awaited<ReturnType<typeof nativeFixture>>;
@@ -32,28 +43,54 @@ describe('dataframe tool contract', () => {
       shownCount: 1000,
       truncated: true,
       countSemantics: 'materialized_prefix',
-      notice: 'The effective row limit is 1000; larger requested limits are capped.',
     });
+    const cappedNotice = (result.structuredContent as { notice?: string }).notice;
+    expect(cappedNotice).toContain(
+      'The effective row limit is 1000; larger requested limits are capped.',
+    );
+    expect(cappedNotice).toContain('ORDER BY');
+    expect(cappedNotice).toContain('OFFSET 1000');
+    expect(cappedNotice).not.toContain('LIMIT 1000 OFFSET 1000');
+    expect(cappedNotice).toContain('SELECT COUNT(*) FROM (unpaged_query)');
+    expect(cappedNotice).not.toContain('<query>');
     const rendered = result.content
       .filter((block) => block.type === 'text')
       .map((block) => block.text)
       .join('');
-    expect(rendered).toContain(
-      'The effective row limit is 1000; larger requested limits are capped.',
-    );
+    expect(markdownText(rendered)).toContain(cappedNotice!);
+
     const exact = await runToolContract(dataframeQueryTool, {
       canvas_id: handle.canvas_id,
       sql: `SELECT a.T2M FROM ${handle.table} a CROSS JOIN ${handle.table} b`,
       rowLimit: 1000,
     });
     expect(exact.structuredContent).toMatchObject({ shownCount: 1000, truncated: true });
-    expect(exact.structuredContent).not.toHaveProperty('notice');
-    expect(
-      exact.content
-        .filter((block) => block.type === 'text')
-        .map((block) => block.text)
-        .join(''),
-    ).not.toContain('effective row limit');
+    const exactNotice = (exact.structuredContent as { notice?: string }).notice;
+    expect(exactNotice).toBeDefined();
+    expect(exactNotice).not.toContain('effective row limit');
+    expect(exactNotice).toContain('ORDER BY');
+    expect(exactNotice).toContain('OFFSET 1000');
+    expect(exactNotice).not.toContain('LIMIT 1000 OFFSET 1000');
+    expect(exactNotice).toContain('SELECT COUNT(*) FROM (unpaged_query)');
+    expect(exactNotice).not.toContain('<query>');
+    const exactRendered = exact.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('');
+    expect(markdownText(exactRendered)).toContain(exactNotice!);
+    expect(exactRendered).not.toContain('effective row limit');
+
+    const exactComplete = await runToolContract(dataframeQueryTool, {
+      canvas_id: handle.canvas_id,
+      sql: `SELECT T2M FROM ${handle.table}`,
+      rowLimit: 1000,
+    });
+    expect(exactComplete.structuredContent).toMatchObject({
+      shownCount: 400,
+      truncated: false,
+      countSemantics: 'exact',
+    });
+    expect(exactComplete.structuredContent).not.toHaveProperty('notice');
   });
   it('returns a value longer than 40,000 characters whole, with the effective-limit notice on both surfaces', async () => {
     const handle = await stage();
@@ -324,6 +361,209 @@ describe('dataframe tool contract', () => {
       expect(res.structuredContent, String(bad)).toMatchObject({
         error: { code: JsonRpcErrorCode.InvalidParams },
       });
+    }
+  });
+
+  it('emits identical continuation guidance on both query surfaces when truncated and none when complete or empty (#64)', async () => {
+    const handle = await stage();
+    const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+      res.content
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n');
+
+    const truncatedCases: [string, string, number | undefined, number][] = [
+      [
+        'default rowLimit (100)',
+        `SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER)`,
+        undefined,
+        100,
+      ],
+      [
+        'explicit rowLimit (50)',
+        `SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER)`,
+        50,
+        50,
+      ],
+      [
+        'OFFSET-only query',
+        `SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER) OFFSET 10`,
+        50,
+        50,
+      ],
+      [
+        'outer LIMIT query',
+        `SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER) LIMIT 120`,
+        50,
+        50,
+      ],
+      [
+        'nested subquery with inner LIMIT',
+        `SELECT * FROM (SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER) LIMIT 120) ORDER BY CAST(periodKey AS INTEGER)`,
+        50,
+        50,
+      ],
+    ];
+    for (const [label, sql, rowLimit, expectedLimit] of truncatedCases) {
+      const res = await runToolContract(dataframeQueryTool, {
+        canvas_id: handle.canvas_id,
+        sql,
+        ...(rowLimit === undefined ? {} : { rowLimit }),
+      });
+      expect(res.isError, label).not.toBe(true);
+      const sc = res.structuredContent as {
+        shownCount: number;
+        truncated: boolean;
+        notice?: string;
+      };
+      expect(sc.truncated, label).toBe(true);
+      expect(sc.shownCount, label).toBe(expectedLimit);
+      expect(sc.notice, label).toBeDefined();
+      expect(sc.notice, label).not.toContain('effective row limit');
+      expect(sc.notice, label).toContain('ORDER BY');
+      expect(sc.notice, label).toContain(`OFFSET ${expectedLimit}`);
+      expect(sc.notice, label).not.toContain(`LIMIT ${expectedLimit} OFFSET ${expectedLimit}`);
+      expect(sc.notice, label).toContain('SELECT COUNT(*) FROM (unpaged_query)');
+      expect(sc.notice, label).not.toContain('<query>');
+      expect(sc.notice, label).toContain('trailing semicolon');
+      expect(sc.notice, label).toContain('-- comment');
+      expect(markdownText(textOf(res)), label).toContain(sc.notice!);
+    }
+
+    for (const [label, sql, rowLimit] of [
+      [
+        'complete exact LIMIT',
+        `SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER) LIMIT 50`,
+        50,
+      ],
+      [
+        'empty past end',
+        `SELECT periodKey, T2M FROM ${handle.table} ORDER BY CAST(periodKey AS INTEGER) OFFSET 400`,
+        50,
+      ],
+    ] as const) {
+      const res = await runToolContract(dataframeQueryTool, {
+        canvas_id: handle.canvas_id,
+        sql,
+        rowLimit,
+      });
+      expect(res.isError, label).not.toBe(true);
+      expect(res.structuredContent, label).not.toHaveProperty('notice');
+      expect(markdownText(textOf(res)), label).not.toContain(
+        'SELECT COUNT(*) FROM (unpaged_query)',
+      );
+    }
+  });
+
+  it('supports compactProvenance on whole-canvas describe with boolean input repairs and preserves explicit table provenance (#66)', async () => {
+    const captured = await capturedComparison();
+    const presented = await fixture.service.presentComparison(
+      captured,
+      undefined,
+      fixture.ctx,
+      'nasa_power_compare_locations',
+    );
+    const canvasId = presented.dataset!.canvas_id;
+    const obsTable = presented.dataset!.table;
+    const summaryTables = [
+      presented.summaryDatasets!.buckets.table,
+      presented.summaryDatasets!.locations.table,
+    ];
+    const textOf = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+      res.content
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n');
+
+    type DescribeResultWire = {
+      tables: {
+        table: string;
+        provenance: { sourceTool: string; createdAt: string; envelope?: unknown; sameAs?: string };
+      }[];
+    };
+
+    const fullDefault = await runToolContract(dataframeDescribeTool, { canvas_id: canvasId });
+    expect(fullDefault.isError).not.toBe(true);
+    const fullJsonSize = JSON.stringify(fullDefault.structuredContent).length;
+    const fullTextSize = textOf(fullDefault).length;
+
+    for (const [label, extra] of [
+      ['omitted', {}],
+      ['false', { compactProvenance: false }],
+      ['blank string', { compactProvenance: '' }],
+      ['null', { compactProvenance: null }],
+      ['string false', { compactProvenance: 'false' }],
+    ] as const) {
+      const res = await runToolContract(dataframeDescribeTool, {
+        canvas_id: canvasId,
+        ...extra,
+      } as unknown as Parameters<typeof runToolContract<typeof dataframeDescribeTool>>[1]);
+      expect(res.isError, label).not.toBe(true);
+      const wire = res.structuredContent as DescribeResultWire;
+      expect(wire.tables, label).toHaveLength(3);
+      for (const entry of wire.tables) {
+        expect(entry.provenance.envelope, `${label}:${entry.table}`).toBeDefined();
+        expect(entry.provenance.sameAs, `${label}:${entry.table}`).toBeUndefined();
+      }
+    }
+
+    for (const [label, extra] of [
+      ['true with omitted table', { compactProvenance: true }],
+      ['string true with omitted table', { compactProvenance: 'true' }],
+      ['true with empty table', { table: '', compactProvenance: true }],
+      ['true with null table', { table: null, compactProvenance: true }],
+    ] as const) {
+      const res = await runToolContract(dataframeDescribeTool, {
+        canvas_id: canvasId,
+        ...extra,
+      } as unknown as Parameters<typeof runToolContract<typeof dataframeDescribeTool>>[1]);
+      expect(res.isError, label).not.toBe(true);
+      const wire = res.structuredContent as DescribeResultWire;
+      expect(wire.tables, label).toHaveLength(3);
+      const obsEntry = wire.tables.find((entry) => entry.table === obsTable);
+      expect(obsEntry?.provenance.envelope, label).toBeDefined();
+      expect(obsEntry?.provenance.sameAs, label).toBeUndefined();
+      for (const summaryTable of summaryTables) {
+        const entry = wire.tables.find((item) => item.table === summaryTable);
+        expect(entry?.provenance, `${label}:${summaryTable}`).toEqual({
+          sourceTool: 'nasa_power_compare_locations',
+          createdAt: obsEntry!.provenance.createdAt,
+          sameAs: obsTable,
+        });
+      }
+      const rendered = textOf(res);
+      expect(rendered, label).toContain('sameAs');
+      expect(rendered, label).toContain(obsTable);
+      expect(JSON.stringify(wire).length, label).toBeLessThan(fullJsonSize * 0.5);
+      expect(rendered.length, label).toBeLessThan(fullTextSize * 0.5);
+    }
+
+    const explicitSummary = await runToolContract(dataframeDescribeTool, {
+      canvas_id: canvasId,
+      table: summaryTables[0]!,
+      compactProvenance: true,
+    });
+    expect(explicitSummary.isError).not.toBe(true);
+    const explicitWire = explicitSummary.structuredContent as DescribeResultWire;
+    expect(explicitWire.tables).toHaveLength(1);
+    expect(explicitWire.tables[0]?.provenance.envelope).toBeDefined();
+    expect(explicitWire.tables[0]?.provenance.sameAs).toBeUndefined();
+    expect(textOf(explicitSummary)).toContain('envelope');
+    expect(textOf(explicitSummary)).not.toContain('sameAs');
+
+    for (const bad of [' ', 'yes', 1, 0]) {
+      const res = await runToolContract(dataframeDescribeTool, {
+        canvas_id: canvasId,
+        compactProvenance: bad,
+      } as unknown as Parameters<typeof runToolContract<typeof dataframeDescribeTool>>[1]);
+      expect(res.isError, String(bad)).toBe(true);
+      expect(res.structuredContent, String(bad)).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_arguments', recovery: { hint: expect.any(String) } },
+        },
+      });
+      expect(textOf(res), String(bad)).toContain('invalid_arguments');
     }
   });
 });

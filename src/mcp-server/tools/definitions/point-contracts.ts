@@ -35,6 +35,7 @@ export async function presentPoint(
   canvasId: string | undefined,
   ctx: Context,
   sourceTool: string,
+  compactSplit?: boolean,
 ) {
   const normalized = normalizeDateWindow(request);
   const aliasNotice =
@@ -61,6 +62,7 @@ export async function presentPoint(
       lease,
       dataNotice,
       dataNotice,
+      compactSplit,
     );
   });
 }

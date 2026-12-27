@@ -16,6 +16,7 @@ import {
   ComparisonLocationSchema,
   comparisonNotices,
   DatasetHandleSchema,
+  datasetLimitError,
   describePowerError,
   getPowerService,
   NormalizedCompareRequestSchema,
@@ -163,6 +164,7 @@ export async function presentComparison(
   request: CompareRequest,
   canvasId: string | undefined,
   ctx: Context,
+  compactSplit?: boolean,
 ) {
   const normalized = normalizeDateWindow(request);
   let aliasNotice: string | undefined;
@@ -266,16 +268,39 @@ export async function presentComparison(
         }
       }
       if (parameters.size > POWER_LIMITS.columns)
-        throw powerError('dataset_limit', 'Merged comparison exceeds the scientific column bound.');
-      for (const row of dataset.rows) {
+        throw datasetLimitError({
+          message: 'Merged comparison exceeds the scientific column bound.',
+          limit: 'columns',
+          unit: 'columns',
+          threshold: POWER_LIMITS.columns,
+          measured: parameters.size,
+          lowerBound: index < inputs.length - 1,
+          surface: 'comparison',
+        });
+      for (const [rowIndex, row] of dataset.rows.entries()) {
         callCtx.signal.throwIfAborted();
+        if (rows.length >= POWER_LIMITS.rows)
+          throw datasetLimitError({
+            message: 'Complete merged comparison exceeds the observation row limit.',
+            limit: 'rows',
+            unit: 'rows',
+            threshold: POWER_LIMITS.rows,
+            measured: rows.length + dataset.rows.length - rowIndex,
+            lowerBound: index < inputs.length - 1,
+            surface: 'comparison',
+          });
         const tagged = { ...row, locationId: identity.locationId, label: identity.label };
         rowBytes += Buffer.byteLength(JSON.stringify(tagged)) + (rows.length ? 1 : 0);
-        if (rows.length >= POWER_LIMITS.rows || rowBytes > POWER_LIMITS.rowBytes)
-          throw powerError(
-            'dataset_limit',
-            'Complete merged comparison exceeds normalized dataset bounds.',
-          );
+        if (rowBytes > POWER_LIMITS.rowBytes)
+          throw datasetLimitError({
+            message: 'Complete merged comparison exceeds the normalized row byte limit.',
+            limit: 'rowBytes',
+            unit: 'bytes',
+            threshold: POWER_LIMITS.rowBytes,
+            measured: rowBytes,
+            lowerBound: rowIndex < dataset.rows.length - 1 || index < inputs.length - 1,
+            surface: 'comparison',
+          });
         rows.push(tagged);
       }
       lease.rowBytes(rowBytes);
@@ -419,6 +444,7 @@ export async function presentComparison(
       lease,
       notice,
       dataNotice,
+      compactSplit,
     );
   });
 }

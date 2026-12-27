@@ -7,15 +7,24 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POWER_LIMITS } from '@/config/server-config.js';
 import { ComparisonOutputSchema } from '@/mcp-server/tools/definitions/comparison-contracts.js';
 import { compareLocationsTool } from '@/mcp-server/tools/definitions/nasa-power-compare-locations.tool.js';
 import { getRegionTool } from '@/mcp-server/tools/definitions/nasa-power-get-region.tool.js';
 import { formatFaithfully } from '@/services/canvas/format.js';
 import { initCanvasService } from '@/services/canvas/index.js';
+import type { SplitPlan } from '@/services/canvas/inline-split.js';
 import {
+  assertDatasetBounds,
   initPowerService,
+  normalizePoint,
+  normalizeRegion,
   type ObservationRow,
+  PointPayloadSchema,
   PowerDatasetSchema,
+  PowerRequestSchema,
+  RegionPayloadSchema,
+  RegionRequestSchema,
 } from '@/services/power/index.js';
 import { fakePower } from '../../fake-power.js';
 import { markdownText } from '../../markdown-text.js';
@@ -103,6 +112,8 @@ describe('geographic HTTP contracts', () => {
             'SI_TILTED_MAX',
             'IMERG_PRECTOT',
             'SFMC',
+            'ALLSKY_SFC_SW_DNI',
+            'NO2_TROP_VCD',
           ].map((code) => [code, {}]),
         ),
       );
@@ -961,6 +972,19 @@ describe('geographic HTTP contracts', () => {
     reply = () => Response.json({ ...point(), padding });
     const result = await settle(runRaw(compareLocationsTool, { locations, selection }));
     failure(result, 'dataset_limit');
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          limit: 'comparisonBodyBytes',
+          unit: 'bytes',
+          threshold: POWER_LIMITS.comparisonBodyBytes,
+          measured: expect.any(Number),
+          lowerBound: true,
+        },
+      },
+    });
+    expect(text(result)).toContain('limit: comparisonBodyBytes');
+    expect(text(result)).toContain('lowerBound: true');
     expect(observations()).toHaveLength(3);
   });
   it('propagates cancellation rather than turning it into a failed site', async () => {
@@ -1064,8 +1088,284 @@ describe('geographic HTTP contracts', () => {
       }),
     );
     failure(result, 'dataset_limit');
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          limit: 'rowBytes',
+          unit: 'bytes',
+          threshold: POWER_LIMITS.rowBytes,
+          measured: expect.any(Number),
+          lowerBound: true,
+        },
+      },
+    });
+    expect(text(result)).toContain('limit: rowBytes');
+    expect(text(result)).toContain('lowerBound: true');
     expect(observations()).toHaveLength(2);
   }, 15_000);
+
+  describe('size-limit refusals and tailored recoveries (#62)', () => {
+    it('surfaces tailored 366-day recovery and verbatim NASA message on daily regional 422', async () => {
+      const raw = await readFile(
+        new URL('../../fixtures/upstream-422-region-366days.json', import.meta.url),
+        'utf8',
+      );
+      reply = () =>
+        new Response(raw, { status: 422, headers: { 'content-type': 'application/json' } });
+      const result = await settle(
+        runRaw(getRegionTool, {
+          ...region,
+          temporalResolution: 'daily',
+          startDate: '2020-01-01',
+          endDate: '2021-01-01',
+        }),
+      );
+      failure(result, 'upstream_rejected');
+      const verbatim = 'Please do not request a time period greater than 366 days.';
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            status: 422,
+            messages: [verbatim],
+            recovery: { hint: expect.stringContaining('366 days') },
+          },
+        },
+      });
+      expect(text(result)).toContain(verbatim);
+      expect(text(result)).toContain('366 days');
+      expect(text(result)).toContain('nasa_power_list_reference topic coverage');
+    });
+
+    it('propagates tailored hourly 422 recovery into compare_locations failed[] while preserving successes', async () => {
+      const raw = await readFile(
+        new URL('../../fixtures/upstream-422-hourly-extent.json', import.meta.url),
+        'utf8',
+      );
+      const verbatim =
+        'The please shorten your requested time extent for a JSON formatted data request.';
+      reply = (url) =>
+        url.searchParams.get('latitude') === '41'
+          ? new Response(raw, { status: 422, headers: { 'content-type': 'application/json' } })
+          : Response.json(point({ '2020010100': 1 }));
+      const result = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'hourly',
+          startDate: '2020-01-01',
+          endDate: '2020-01-02',
+          locations,
+          selection: { mode: 'parameters', parameters: ['T2M', 'RH2M'] },
+        }),
+      );
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        partial: true,
+        locations: [{ locationId: 'location_1' }, { locationId: 'location_3' }],
+        failed: [
+          {
+            locationId: 'location_2',
+            reason: 'upstream_rejected',
+            message: expect.stringContaining(verbatim),
+            recovery: expect.stringContaining('6,250'),
+          },
+        ],
+      });
+      expect(text(result)).toContain(verbatim);
+      expect(text(result)).toContain('300,000');
+      expect(text(result)).toContain('6,250');
+    });
+
+    it('fires all_locations_failed carrying tailored hourly 422 recovery when every site fails', async () => {
+      const raw = await readFile(
+        new URL('../../fixtures/upstream-422-hourly-extent.json', import.meta.url),
+        'utf8',
+      );
+      const verbatim =
+        'The please shorten your requested time extent for a JSON formatted data request.';
+      reply = () =>
+        new Response(raw, { status: 422, headers: { 'content-type': 'application/json' } });
+      const result = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'hourly',
+          startDate: '2020-01-01',
+          endDate: '2020-01-02',
+          locations: locations.slice(0, 2),
+          selection: { mode: 'parameters', parameters: ['T2M', 'RH2M'] },
+        }),
+      );
+      failure(result, 'all_locations_failed');
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            failed: [
+              {
+                locationId: 'location_1',
+                reason: 'upstream_rejected',
+                recovery: expect.stringContaining('6,250'),
+              },
+              {
+                locationId: 'location_2',
+                reason: 'upstream_rejected',
+                recovery: expect.stringContaining('6,250'),
+              },
+            ],
+          },
+        },
+      });
+      expect(text(result)).toContain(verbatim);
+      expect(text(result)).toContain('6,250');
+    });
+
+    it('reports comparison merged columns limit with lowerBound only when later sites remain', async () => {
+      const siteCols = (offset: number, count: number) =>
+        Object.fromEntries(
+          Array.from({ length: count }, (_, i) => [`P_${offset + i}`, { JAN: 1 }]),
+        );
+      reply = (url) => {
+        const lat = Number(url.searchParams.get('latitude'));
+        if (lat === 40) return Response.json(feature(siteCols(0, 40), 40));
+        if (lat === 41) return Response.json(feature(siteCols(40, 25), 41));
+        return Response.json(feature(siteCols(65, 5), 42));
+      };
+      const partialRes = await settle(runRaw(compareLocationsTool, { locations, selection }));
+      failure(partialRes, 'dataset_limit');
+      expect(partialRes.structuredContent).toMatchObject({
+        error: {
+          data: {
+            limit: 'columns',
+            unit: 'columns',
+            threshold: POWER_LIMITS.columns,
+            measured: 65,
+            lowerBound: true,
+          },
+        },
+      });
+      expect(text(partialRes)).toContain('limit: columns');
+      expect(text(partialRes)).toContain('lowerBound: true');
+
+      const exactRes = await settle(
+        runRaw(compareLocationsTool, { locations: locations.slice(0, 2), selection }),
+      );
+      failure(exactRes, 'dataset_limit');
+      const exactData = (exactRes.structuredContent as { error: { data: Record<string, unknown> } })
+        .error.data;
+      expect(exactData).toMatchObject({
+        limit: 'columns',
+        unit: 'columns',
+        threshold: POWER_LIMITS.columns,
+        measured: 65,
+      });
+      expect(exactData.lowerBound).toBeUndefined();
+      expect(text(exactRes)).not.toContain('lowerBound');
+    });
+
+    it('splits comparison merged rows limit from rowBytes with exact vs lowerBound flags', async () => {
+      /** Minimal stub row stays far under 32 MiB at 250k rows so the rows branch fires before rowBytes. */
+      const stubRow = { k: 1 } as unknown as ObservationRow;
+      vi.spyOn(source, 'validateRequest').mockResolvedValue();
+      vi.spyOn(source, 'point').mockImplementation(async (req) => ({
+        request: req,
+        metadata: {
+          endpointUrl: 'https://power.larc.nasa.gov/',
+          fetchedAt: '2026-10-19T00:00:00Z',
+          cacheHit: false,
+          unitsMode: 'metric',
+          messages: [],
+          extra: {},
+        },
+        parameters: [{ code: 'T2M', valueKind: 'number', extra: {} }],
+        expansions: {},
+        omittedParameters: [],
+        summaries: [],
+        rows: Array.from({ length: 130_000 }, () => stubRow),
+      }));
+      try {
+        const partialRes = await settle(runRaw(compareLocationsTool, { locations, selection }));
+        failure(partialRes, 'dataset_limit');
+        expect(partialRes.structuredContent).toMatchObject({
+          error: {
+            data: {
+              limit: 'rows',
+              unit: 'rows',
+              threshold: POWER_LIMITS.rows,
+              measured: 260_000,
+              lowerBound: true,
+            },
+          },
+        });
+        expect(text(partialRes)).toContain('limit: rows');
+        expect(text(partialRes)).toContain('measured: 260000');
+        expect(text(partialRes)).toContain('lowerBound: true');
+
+        const exactRes = await settle(
+          runRaw(compareLocationsTool, { locations: locations.slice(0, 2), selection }),
+        );
+        failure(exactRes, 'dataset_limit');
+        const exactData = (
+          exactRes.structuredContent as { error: { data: Record<string, unknown> } }
+        ).error.data;
+        expect(exactData).toMatchObject({
+          limit: 'rows',
+          unit: 'rows',
+          threshold: POWER_LIMITS.rows,
+          measured: 260_000,
+        });
+        expect(exactData.lowerBound).toBeUndefined();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('reports exact comparison rowBytes when the final row of the final site crosses the limit', async () => {
+      const bigVal = 'x'.repeat(17 * 1024 * 1024);
+      const heavyRow = {
+        periodKey: 'JAN',
+        periodKind: 'climatology_month',
+        date: null,
+        year: null,
+        month: 1,
+        hour: null,
+        latitude: 40,
+        longitude: -120,
+        elevation: null,
+        T2M: bigVal,
+      } as unknown as ObservationRow;
+      vi.spyOn(source, 'validateRequest').mockResolvedValue();
+      vi.spyOn(source, 'point').mockImplementation(async (req) => ({
+        request: req,
+        metadata: {
+          endpointUrl: 'https://power.larc.nasa.gov/',
+          fetchedAt: '2026-10-19T00:00:00Z',
+          cacheHit: false,
+          unitsMode: 'metric',
+          messages: [],
+          extra: {},
+        },
+        parameters: [{ code: 'T2M', valueKind: 'number', extra: {} }],
+        expansions: {},
+        omittedParameters: [],
+        summaries: [],
+        rows: [heavyRow],
+      }));
+      try {
+        const res = await settle(
+          runRaw(compareLocationsTool, { locations: locations.slice(0, 2), selection }),
+        );
+        failure(res, 'dataset_limit');
+        const data = (res.structuredContent as { error: { data: Record<string, unknown> } }).error
+          .data;
+        expect(data).toMatchObject({
+          limit: 'rowBytes',
+          unit: 'bytes',
+          threshold: POWER_LIMITS.rowBytes,
+          measured: expect.any(Number),
+        });
+        expect(Number(data.measured)).toBeGreaterThan(POWER_LIMITS.rowBytes);
+        expect(data.lowerBound).toBeUndefined();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+  });
 
   describe('locations past one call', () => {
     const sites = (count: number) =>
@@ -1462,6 +1762,362 @@ describe('geographic HTTP contracts', () => {
       const rows = await resend(compareLocationsTool, args, split.calls);
       expect(rows).toHaveLength(130);
     });
+
+    const expandSplitPlan = (plan: SplitPlan): Record<string, unknown>[] => {
+      const skipped = new Set((plan.skip ?? []).map(([g, w]) => `${g}:${w}`));
+      const out: Record<string, unknown>[] = [];
+      for (let gi = 0; gi < plan.groups.length; gi++) {
+        for (let wi = 0; wi < plan.windows.length; wi++) {
+          if (skipped.has(`${gi}:${wi}`)) continue;
+          out.push({ ...plan.groups[gi], ...plan.windows[wi] });
+        }
+      }
+      expect(out).toHaveLength(plan.callCount);
+      return out;
+    };
+
+    const assertCompactRefusal = (
+      result: Awaited<ReturnType<typeof runRaw>>,
+      expectedCalls: Record<string, unknown>[],
+      expectedRowCount: number,
+    ) => {
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: {
+          data: {
+            reason: string;
+            rowCount: number;
+            inlineRows: number;
+            calls?: unknown;
+            splitPlan: SplitPlan;
+            deferredLocations?: unknown[];
+            recovery: { hint: string };
+          };
+        };
+      };
+      expect(error.data.reason).toBe('canvas_required');
+      expect(error.data.rowCount).toBe(expectedRowCount);
+      expect(error.data.calls).toBeUndefined();
+      expect(error.data.splitPlan).toBeDefined();
+      expect(expandSplitPlan(error.data.splitPlan)).toEqual(expectedCalls);
+      expect(error.data.recovery.hint).toContain('splitPlan.groups');
+      expect(error.data.recovery.hint).toContain('splitPlan.windows');
+      expect(error.data.recovery.hint).toContain('replacing arrays whole');
+      const rawText = text(result);
+      const rendered = markdownText(rawText);
+      expect(rendered).toContain(`splitPlan.callCount: ${expectedCalls.length}`);
+      for (const [i, g] of error.data.splitPlan.groups.entries()) {
+        const json = JSON.stringify(g);
+        expect(rendered).toContain(`splitPlan.groups[${i}]: ${json}`);
+        expect(rawText).toContain(`\`${json}\``);
+      }
+      for (const [i, w] of error.data.splitPlan.windows.entries()) {
+        const json = JSON.stringify(w);
+        expect(rendered).toContain(`splitPlan.windows[${i}]: ${json}`);
+        expect(rawText).toContain(`\`${json}\``);
+      }
+      return error.data;
+    };
+
+    it('splits the 3-city default solar_pv climatology example by parameter group and matches compactSplit (#58, #65)', async () => {
+      const solarPv = [
+        'ALLSKY_SFC_SW_DWN',
+        'ALLSKY_SFC_SW_DNI',
+        'ALLSKY_SFC_SW_DIFF',
+        'ALLSKY_KT',
+        'T2M',
+      ];
+      offline(solarPv);
+      const args = {
+        locations: [
+          { label: 'Ames', latitude: 42.02, longitude: -93.62 },
+          { label: 'Phoenix', latitude: 33.45, longitude: -112.07 },
+          { label: 'Seattle', latitude: 47.61, longitude: -122.33 },
+        ],
+      };
+      const fullRes = await settle(runRaw(compareLocationsTool, args));
+      const split = sizedRefusal(fullRes, 39);
+      expect(split.calls.length).toBeGreaterThan(1);
+      for (const call of split.calls) expect(Object.keys(call)).toEqual(['selection']);
+
+      const compactRes = await settle(
+        runRaw(compareLocationsTool, { ...args, compactSplit: true }),
+      );
+      assertCompactRefusal(compactRes, split.calls, 39);
+
+      const recoveredParams = new Set<string>();
+      for (const call of split.calls) {
+        const res = await settle(runRaw(compareLocationsTool, { ...args, ...call }));
+        expect(res.isError).not.toBe(true);
+        const out = res.structuredContent as {
+          dataset: null;
+          rowCount: number;
+          locations: { label: string }[];
+          parameters: { code: string }[];
+        };
+        expect(out.dataset).toBeNull();
+        expect(out.rowCount).toBe(39);
+        expect(out.locations.map((l) => l.label)).toEqual(['Ames', 'Phoenix', 'Seattle']);
+        for (const p of out.parameters) recoveredParams.add(p.code);
+      }
+      expect([...recoveredParams].sort()).toEqual([...solarPv].sort());
+    });
+
+    it('splits odd site counts (5 sorted, 7, 9, and 11 deferred) on default climatology and recovers every site and parameter (#65)', async () => {
+      const solarPv = [
+        'ALLSKY_SFC_SW_DWN',
+        'ALLSKY_SFC_SW_DNI',
+        'ALLSKY_SFC_SW_DIFF',
+        'ALLSKY_KT',
+        'T2M',
+      ];
+      offline(solarPv);
+      const mkSites = (n: number) =>
+        Array.from({ length: n }, (_, i) => ({
+          label: `city_${i + 1}`,
+          latitude: 30 + i,
+          longitude: -100 - i,
+        }));
+
+      // 5-site sorted by T2M
+      const args5 = {
+        locations: mkSites(5),
+        sort: { parameter: 'T2M', direction: 'desc' as const },
+      };
+      const split5 = sizedRefusal(await settle(runRaw(compareLocationsTool, args5)), 65);
+      const compact5 = await settle(runRaw(compareLocationsTool, { ...args5, compactSplit: true }));
+      assertCompactRefusal(compact5, split5.calls, 65);
+      const seen5 = new Set<string>();
+      for (const call of split5.calls) {
+        const res = await settle(runRaw(compareLocationsTool, { ...args5, ...call }));
+        expect(res.isError).not.toBe(true);
+        const out = res.structuredContent as {
+          dataset: null;
+          locations: { label: string }[];
+          parameters: { code: string }[];
+          sort: { parameter: string } | null;
+        };
+        expect(out.dataset).toBeNull();
+        expect(out.sort?.parameter).toBe('T2M');
+        for (const l of out.locations)
+          for (const p of out.parameters) seen5.add(`${l.label}|${p.code}`);
+      }
+      expect(seen5.size).toBe(5 * solarPv.length);
+
+      // 7-site, 9-site, and 11-site deferred (compares 9, defers 2)
+      for (const [total, compared] of [
+        [7, 7],
+        [9, 9],
+        [11, 9],
+      ] as const) {
+        const siteList = mkSites(total);
+        const args = { locations: siteList };
+        const full = await settle(runRaw(compareLocationsTool, args));
+        const split = sizedRefusal(full, compared * 13);
+        const compact = await settle(runRaw(compareLocationsTool, { ...args, compactSplit: true }));
+        const compactData = assertCompactRefusal(compact, split.calls, compared * 13);
+        if (total === 11) {
+          expect(compactData.deferredLocations).toStrictEqual(siteList.slice(9));
+          expect(compactData.recovery.hint).toContain('Input locations 10–11 were not compared');
+        }
+        const seen = new Set<string>();
+        for (const call of split.calls) {
+          const res = await settle(runRaw(compareLocationsTool, { ...args, ...call }));
+          expect(res.isError).not.toBe(true);
+          const out = res.structuredContent as {
+            dataset: null;
+            locations: { label: string }[];
+            parameters: { code: string }[];
+          };
+          expect(out.dataset).toBeNull();
+          for (const l of out.locations)
+            for (const p of out.parameters) seen.add(`${l.label}|${p.code}`);
+        }
+        expect(seen.size).toBe(compared * solarPv.length);
+      }
+    }, 30_000);
+
+    it('handles PSC/WSC corrections (served and omitted), expanded aliases, and partial site failures in comparison parameter splits (#65)', async () => {
+      const codes = ['T2M', 'RH2M', 'WS10M', 'PS', 'ALLSKY_SFC_SW_DWN', 'PSC', 'WSC'];
+      const baseFake = fakePower(codes);
+      source.dispose();
+      source = initPowerService({
+        fetch: async (input) => {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          // Fail site 3 operationally, omit WSC on site 1 & 2, keep PSC served
+          if (url.pathname.endsWith('/point') && url.searchParams.get('latitude') === '42')
+            return new Response('unavailable', { status: 503 });
+          const res = await baseFake.fetch(input);
+          if (url.pathname.endsWith('/point')) {
+            const json = (await res.json()) as {
+              properties: { parameter: Record<string, unknown> };
+              parameters: Record<string, unknown>;
+            };
+            delete json.properties.parameter.WSC;
+            delete json.parameters.WSC;
+            return Response.json(json);
+          }
+          return res;
+        },
+        config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+      });
+      const args = {
+        locations: [
+          { label: 's1', latitude: 40, longitude: -100 },
+          { label: 's2', latitude: 41, longitude: -100 },
+          { label: 's3', latitude: 42, longitude: -100 },
+          { label: 's4', latitude: 43, longitude: -100 },
+        ],
+        selection: {
+          mode: 'parameters' as const,
+          parameters: ['T2M', 'RH2M', 'WS10M', 'PS', 'ALLSKY_SFC_SW_DWN'],
+        },
+        siteElevation: 120,
+        windElevation: 20,
+        windSurface: 'airportice' as const,
+      };
+      const split = sizedRefusal(await settle(runRaw(compareLocationsTool, args)), 39);
+      for (const call of split.calls) {
+        const res = await settle(runRaw(compareLocationsTool, { ...args, ...call }));
+        expect(res.isError).not.toBe(true);
+        const out = res.structuredContent as {
+          dataset: null;
+          partial: boolean;
+          parameters: { code: string }[];
+          locations: { omittedParameters: { code: string }[] }[];
+        };
+        expect(out.dataset).toBeNull();
+        expect(out.parameters.some((p) => p.code === 'PSC')).toBe(true);
+        expect(out.locations[0]?.omittedParameters.some((o) => o.code === 'WSC')).toBe(true);
+      }
+
+      // Expanded alias SI_EF_TILTED_SURFACE (real captured 8-member expansion) cannot fit even 2 sites -> calls: []
+      const tiltedCaptured = JSON.parse(
+        await readFile(
+          new URL('../../fixtures/climatology-tilted-1991-2020.json', import.meta.url),
+          'utf8',
+        ),
+      ) as {
+        properties: { parameter: Record<string, Record<string, number | string>> };
+        parameters: Record<string, unknown>;
+        header: Record<string, unknown>;
+      };
+      let tiltedMembers = Object.keys(tiltedCaptured.properties.parameter);
+      const scalarFake = fakePower([
+        'SI_EF_TILTED_SURFACE',
+        'T2M',
+        'RH2M',
+        'WS10M',
+        'PS',
+        'ALLSKY_SFC_SW_DWN',
+      ]);
+      source.dispose();
+      source = initPowerService({
+        fetch: async (input) => {
+          const url = new URL(input instanceof Request ? input.url : String(input));
+          if (!url.pathname.endsWith('/point')) return scalarFake.fetch(input);
+          const requested = (url.searchParams.get('parameters') ?? '').split(',');
+          const res = await scalarFake.fetch(input);
+          const json = (await res.json()) as {
+            properties: { parameter: Record<string, Record<string, number | string>> };
+            parameters: Record<string, unknown>;
+          };
+          if (requested.includes('SI_EF_TILTED_SURFACE')) {
+            delete json.properties.parameter.SI_EF_TILTED_SURFACE;
+            delete json.parameters.SI_EF_TILTED_SURFACE;
+            for (const member of tiltedMembers) {
+              json.properties.parameter[member] = tiltedCaptured.properties.parameter[member]!;
+              if (tiltedCaptured.parameters[member])
+                json.parameters[member] = tiltedCaptured.parameters[member];
+            }
+          }
+          return Response.json(json);
+        },
+        config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+      });
+      const tiltedSelection = {
+        mode: 'parameters' as const,
+        parameters: ['SI_EF_TILTED_SURFACE', 'T2M', 'RH2M', 'WS10M', 'PS', 'ALLSKY_SFC_SW_DWN'],
+      };
+      // Full 8-member captured expansion: indivisible alias exceeds 40k even on 2 sites -> calls: [] (no splitPlan)
+      const indivisibleRes = await settle(
+        runRaw(compareLocationsTool, {
+          locations: [
+            { label: 't1', latitude: 35, longitude: -105 },
+            { label: 't2', latitude: 36, longitude: -105 },
+          ],
+          selection: tiltedSelection,
+          compactSplit: true,
+        }),
+      );
+      expect(indivisibleRes.isError).toBe(true);
+      const indivisibleData = (
+        indivisibleRes.structuredContent as { error: { data: Record<string, unknown> } }
+      ).error.data;
+      expect(indivisibleData).toMatchObject({ reason: 'canvas_required', rowCount: 26, calls: [] });
+      expect(indivisibleData.splitPlan).toBeUndefined();
+
+      // 3-member expansion (fits inline alone on 2/3 sites, overflows with 5 scalars) keeps alias indivisible and replays inline
+      tiltedMembers = tiltedMembers.slice(0, 3);
+      const tilted3Args = {
+        locations: [
+          { label: 't1', latitude: 35, longitude: -106 },
+          { label: 't2', latitude: 36, longitude: -106 },
+          { label: 't3', latitude: 37, longitude: -106 },
+        ],
+        selection: tiltedSelection,
+      };
+      const tilted3Split = sizedRefusal(
+        await settle(runRaw(compareLocationsTool, tilted3Args)),
+        39,
+      );
+      const tilted3Requested = tilted3Split.calls.flatMap(
+        (c) => (c as { selection: { parameters: string[] } }).selection.parameters,
+      );
+      expect(tilted3Requested).toContain('SI_EF_TILTED_SURFACE');
+      for (const call of tilted3Split.calls) {
+        const res = await settle(runRaw(compareLocationsTool, { ...tilted3Args, ...call }));
+        expect(res.isError).not.toBe(true);
+        expect(res.structuredContent).toMatchObject({ dataset: null });
+      }
+    });
+
+    it('emits factored splitPlan on tiled daily region and strips compactSplit across string/blank/null inputs (#58)', async () => {
+      offline(['T2M']);
+      const args = {
+        latitudeMin: 40,
+        latitudeMax: 50,
+        longitudeMin: -125,
+        longitudeMax: -115,
+        parameter: 'T2M',
+        startDate: '2024-01-01',
+        endDate: '2024-01-03',
+      };
+      const fullSplit = sizedRefusal(await settle(runRaw(getRegionTool, args)), 1071);
+      const compactRes = await settle(runRaw(getRegionTool, { ...args, compactSplit: 'true' }));
+      const compactData = assertCompactRefusal(compactRes, fullSplit.calls, 1071);
+      expect(compactData.splitPlan.groups.length).toBeGreaterThan(1);
+      expect(compactData.splitPlan.windows).toHaveLength(3);
+      for (const g of compactData.splitPlan.groups) expect(g).not.toHaveProperty('compactSplit');
+
+      // false / "false" / "" / null keep default full calls
+      for (const val of [false, 'false', '', null]) {
+        const res = await settle(runRaw(getRegionTool, { ...args, compactSplit: val }));
+        sizedRefusal(res, 1071);
+      }
+
+      // whitespace-only string rejected with invalid_arguments
+      const bad = await runRaw(getRegionTool, { ...args, compactSplit: ' ' });
+      expect(bad.isError).toBe(true);
+      expect(bad.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+
+      // Re-sending expanded splitPlan recovers every cell-day inline and echoes no compactSplit
+      const rows = await resend(getRegionTool, args, expandSplitPlan(compactData.splitPlan));
+      expect(rows).toHaveLength(1071);
+      expect(new Set(rows.map(identity)).size).toBe(1071);
+    });
   });
 
   it.each(['SI_EF_TILTED_SURFACE', 'SI_TILTED_AVG', 'SI_TILTED_MIN', 'SI_TILTED_MAX'] as const)(
@@ -1792,6 +2448,144 @@ describe('geographic HTTP contracts', () => {
       expect(defNotice.match(/GEOSIT/g)).toHaveLength(1);
       expect(text(deferredCmp)).toContain(defNotice);
     });
+
+    it('wires #59 climatology partial-coverage locationIds on compare_locations and #63 UTC IMERG/TEMPO floors on region and comparison', async () => {
+      /** 1. Regional daily UTC all-null IMERG_PRECTOT emits 1998-01-01 coverage floor on both surfaces. */
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [
+            feature({ IMERG_PRECTOT: { '19971230': -999, '19971231': -999 } }, 40),
+            feature({ IMERG_PRECTOT: { '19971230': -999, '19971231': -999 } }, 41),
+          ],
+          header: { fill_value: -999, time_standard: 'UTC', sources: [] },
+          parameters: { IMERG_PRECTOT: { units: 'mm/day' } },
+        });
+      const imergRegUtc = await settle(
+        runRaw(getRegionTool, {
+          ...region,
+          timeStandard: 'UTC',
+          startDate: '1997-12-30',
+          endDate: '1997-12-31',
+          parameter: 'IMERG_PRECTOT',
+        }),
+      );
+      expect(imergRegUtc.isError).not.toBe(true);
+      const imergRegNotice = (imergRegUtc.structuredContent as { notice: string }).notice;
+      expect(imergRegNotice).toContain('IMERG_PRECTOT');
+      expect(imergRegNotice).toContain('1998-01-01');
+      expect(text(imergRegUtc)).toContain(imergRegNotice);
+
+      /** 2. Comparison explicit climatology 1991-2020 flags affected locationIds only and preserves metadata.range. */
+      const climRange =
+        '30-year Meteorological and Solar Monthly & Annual Climatologies (January 1991 - December 2020)';
+      reply = (url) => {
+        const lat = Number(url.searchParams.get('latitude'));
+        return Response.json({
+          ...feature(
+            {
+              ALLSKY_SFC_SW_DNI: { JAN: lat === 40 ? 3.9 : -999, ANN: lat === 40 ? 5.26 : -999 },
+              T2M: { JAN: -1.7, ANN: 12.0 },
+            },
+            lat,
+          ),
+          header: {
+            fill_value: -999,
+            time_standard: 'UTC',
+            sources: ['MERRA2', 'SYN1DEG', 'POWER'],
+            range: climRange,
+          },
+          parameters: {
+            ALLSKY_SFC_SW_DNI: { units: 'kW-hr/m^2/day' },
+            T2M: { units: 'C' },
+          },
+        });
+      };
+      const climCmp = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1991,
+          endYear: 2020,
+          locations: locations.slice(0, 2),
+          selection: { mode: 'parameters', parameters: ['ALLSKY_SFC_SW_DNI', 'T2M'] },
+        }),
+      );
+      expect(climCmp.isError).not.toBe(true);
+      const climCmpSc = climCmp.structuredContent as {
+        locations: Array<{ metadata: { range?: string } }>;
+        notice?: string;
+      };
+      expect(climCmpSc.locations[0]?.metadata.range).toBe(climRange);
+      expect(climCmpSc.notice).toContain('ALLSKY_SFC_SW_DNI');
+      expect(climCmpSc.notice).toContain('2001');
+      expect(climCmpSc.notice).toContain('location_1');
+      expect(climCmpSc.notice).not.toContain('location_2');
+      expect(climCmpSc.notice).not.toContain('T2M');
+      expect(text(climCmp)).toContain(climCmpSc.notice!);
+
+      /** Default climatology comparison (no years) and regional climatology emit no partial-coverage notice. */
+      const defaultClimCmp = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          locations: locations.slice(0, 2),
+          selection: { mode: 'parameters', parameters: ['ALLSKY_SFC_SW_DNI', 'T2M'] },
+        }),
+      );
+      expect(defaultClimCmp.isError).not.toBe(true);
+      expect(defaultClimCmp.structuredContent).not.toHaveProperty('notice');
+
+      reply = () =>
+        Response.json({
+          type: 'FeatureCollection',
+          features: [
+            feature({ ALLSKY_SFC_SW_DNI: { JAN: 3.9, ANN: 5.26 } }, 40),
+            feature({ ALLSKY_SFC_SW_DNI: { JAN: 3.7, ANN: 5.01 } }, 41),
+          ],
+          header: { fill_value: -999, time_standard: 'UTC', sources: ['SYN1DEG', 'POWER'] },
+          parameters: { ALLSKY_SFC_SW_DNI: { units: 'kW-hr/m^2/day' } },
+        });
+      const { startDate: _rs, endDate: _re, parameter: _rp, ...regBounds } = region;
+      const climReg = await settle(
+        runRaw(getRegionTool, {
+          ...regBounds,
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          parameter: 'ALLSKY_SFC_SW_DNI',
+        }),
+      );
+      expect(climReg.isError).not.toBe(true);
+      expect(climReg.structuredContent).not.toHaveProperty('notice');
+
+      /** 3. Comparison hourly UTC all-null TEMPO emits 2023-08-02 / North America / daylight floor on both surfaces. */
+      reply = (url) =>
+        Response.json({
+          ...feature(
+            { NO2_TROP_VCD: { '2024060100': -999, '2024060101': -999 } },
+            Number(url.searchParams.get('latitude')),
+          ),
+          header: { fill_value: -999, time_standard: 'UTC', sources: [] },
+          parameters: { NO2_TROP_VCD: { units: 'molecules/cm^2' } },
+        });
+      const tempoCmp = await settle(
+        runRaw(compareLocationsTool, {
+          temporalResolution: 'hourly',
+          timeStandard: 'UTC',
+          startDate: '2024-06-01',
+          endDate: '2024-06-01',
+          locations: locations.slice(0, 2),
+          selection: { mode: 'parameters', parameters: ['NO2_TROP_VCD'] },
+        }),
+      );
+      expect(tempoCmp.isError).not.toBe(true);
+      const tempoCmpNotice = (tempoCmp.structuredContent as { notice: string }).notice;
+      expect(tempoCmpNotice).toContain('NO2_TROP_VCD');
+      expect(tempoCmpNotice).toContain('2023-08-02');
+      expect(tempoCmpNotice).toContain('North America');
+      expect(tempoCmpNotice).toContain('daylight');
+      expect(text(tempoCmp)).toContain(tempoCmpNotice);
+    });
   });
 
   describe('input handling characterization (#56)', () => {
@@ -1903,7 +2697,7 @@ describe('geographic HTTP contracts', () => {
       });
       expect(text(compareBlank)).toContain('climatology');
 
-      /** Stringified blank sort also normalizes to undefined. */
+      /** Stringified blank sort and top-level blank sort also normalize to undefined (#56, framework 0.13.29 blank_as_absent). */
       const stringifiedBlankSort = await settle(
         runRaw(compareLocationsTool, {
           locations,
@@ -1913,6 +2707,16 @@ describe('geographic HTTP contracts', () => {
       );
       expect(stringifiedBlankSort.isError).not.toBe(true);
       expect(stringifiedBlankSort.structuredContent).toMatchObject({ sort: null });
+
+      const blankStringSort = await settle(
+        runRaw(compareLocationsTool, {
+          locations,
+          selection,
+          sort: '',
+        }),
+      );
+      expect(blankStringSort.isError).not.toBe(true);
+      expect(blankStringSort.structuredContent).toMatchObject({ sort: null });
 
       /** Reject malformed sort variants, whitespace-only optional fields, mismatched windows, and blank required fields. */
       const invalidCalls: Array<[Parameters<typeof runRaw>[0], unknown]> = [
@@ -1927,7 +2731,6 @@ describe('geographic HTTP contracts', () => {
         ],
         [compareLocationsTool, { locations, selection, sort: { parameter: ' ', direction: ' ' } }],
         [compareLocationsTool, { locations, selection, sort: {} }],
-        [compareLocationsTool, { locations, selection, sort: '' }],
         [compareLocationsTool, { locations, selection, temporalResolution: ' ' }],
         [
           compareLocationsTool,
@@ -2057,4 +2860,210 @@ describe('a deferred comparison at the 20-location ceiling', () => {
       await fixture.close();
     }
   });
+});
+
+describe('normalize dataset_limit structured fields and lowerBound semantics (#62)', () => {
+  const access = {
+    endpointUrl: 'https://power.larc.nasa.gov/',
+    fetchedAt: '2026-10-19T00:00:00Z',
+    cacheHit: false,
+  };
+  const pointReq = PowerRequestSchema.parse({
+    temporalResolution: 'daily',
+    latitude: 40,
+    longitude: -120,
+    startDate: '2020-01-01',
+    endDate: '2020-01-02',
+    selection: { mode: 'parameters', parameters: ['T2M'] },
+  });
+  const regionReq = RegionRequestSchema.parse({
+    temporalResolution: 'daily',
+    latitudeMin: 40,
+    latitudeMax: 42,
+    longitudeMin: -122,
+    longitudeMax: -120,
+    parameter: 'T2M',
+    startDate: '2020-01-01',
+    endDate: '2020-01-02',
+  });
+
+  it('reports exact columns, featureRows, and assertDatasetBounds rows limits', () => {
+    const excessCols = Object.fromEntries(
+      Array.from({ length: POWER_LIMITS.columns + 1 }, (_, i) => [`P${i}`, { '20200101': 1 }]),
+    );
+    let caught: unknown;
+    try {
+      normalizePoint(PointPayloadSchema.parse(feature(excessCols)), pointReq, access);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'columns',
+        unit: 'columns',
+        threshold: POWER_LIMITS.columns,
+        measured: POWER_LIMITS.columns + 1,
+      },
+    });
+    expect((caught as { data: Record<string, unknown> }).data.lowerBound).toBeUndefined();
+    expect((caught as { data: { recovery: { hint: string } } }).data.recovery.hint).toMatch(
+      /fewer parameters/i,
+    );
+
+    const excessSeries: Record<string, number> = {};
+    for (let i = 0; i <= POWER_LIMITS.rows; i++) excessSeries[`K${i}`] = 1;
+    let profileErr: unknown;
+    try {
+      normalizePoint(PointPayloadSchema.parse(feature({ T2M: excessSeries })), pointReq, access);
+    } catch (error) {
+      profileErr = error;
+    }
+    expect(profileErr).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'rows',
+        unit: 'rows',
+        threshold: POWER_LIMITS.rows,
+        measured: POWER_LIMITS.rows + 1,
+      },
+    });
+    expect((profileErr as { data: Record<string, unknown> }).data.lowerBound).toBeUndefined();
+
+    const oneRow = normalizePoint(
+      PointPayloadSchema.parse(feature({ T2M: { '20200101': 1 } })),
+      pointReq,
+      access,
+    ).rows[0]!;
+    let boundsRowsErr: unknown;
+    try {
+      assertDatasetBounds(Array(POWER_LIMITS.rows + 1).fill(oneRow));
+    } catch (error) {
+      boundsRowsErr = error;
+    }
+    expect(boundsRowsErr).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'rows',
+        unit: 'rows',
+        threshold: POWER_LIMITS.rows,
+        measured: POWER_LIMITS.rows + 1,
+      },
+    });
+    expect((boundsRowsErr as { data: Record<string, unknown> }).data.lowerBound).toBeUndefined();
+  });
+
+  it('marks assertDatasetBounds rowBytes lowerBound mid-loop and exact on the final row', () => {
+    const bigRow = (chars: number) =>
+      ({
+        periodKey: '20200101',
+        periodKind: 'day',
+        date: '2020-01-01',
+        year: 2020,
+        month: 1,
+        hour: null,
+        latitude: 40,
+        longitude: -120,
+        elevation: null,
+        T2M: 'x'.repeat(chars),
+      }) as unknown as ObservationRow;
+
+    let midErr: unknown;
+    try {
+      const r = bigRow(12 * 1024 * 1024);
+      assertDatasetBounds([r, r, r, r]);
+    } catch (error) {
+      midErr = error;
+    }
+    expect(midErr).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'rowBytes',
+        unit: 'bytes',
+        threshold: POWER_LIMITS.rowBytes,
+        lowerBound: true,
+      },
+    });
+    expect(Number((midErr as { data: { measured: number } }).data.measured)).toBeGreaterThan(
+      POWER_LIMITS.rowBytes,
+    );
+
+    let lastErr: unknown;
+    try {
+      const r = bigRow(17 * 1024 * 1024);
+      assertDatasetBounds([r, r]);
+    } catch (error) {
+      lastErr = error;
+    }
+    expect(lastErr).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'rowBytes',
+        unit: 'bytes',
+        threshold: POWER_LIMITS.rowBytes,
+      },
+    });
+    expect((lastErr as { data: Record<string, unknown> }).data.lowerBound).toBeUndefined();
+  });
+
+  it('marks normalizeRegion rows lowerBound when cells remain and exact on the last cell', () => {
+    const start = Date.UTC(2000, 0, 1);
+    const makeSeries = (count: number) => {
+      const entries: Record<string, number> = {};
+      for (let i = 0; i < count; i++) {
+        const d = new Date(start + i * 86_400_000);
+        const key = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
+        entries[key] = 1;
+      }
+      return entries;
+    };
+    /** 130,000 days (~356 years) per cell: cell 1 + cell 2 = 260,000 > 250,000. */
+    const cellSeries = makeSeries(130_000);
+    const cell = feature({ T2M: cellSeries });
+
+    let partialErr: unknown;
+    try {
+      normalizeRegion(
+        RegionPayloadSchema.parse({ type: 'FeatureCollection', features: [cell, cell, cell] }),
+        regionReq,
+        access,
+      );
+    } catch (error) {
+      partialErr = error;
+    }
+    expect(partialErr).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'rows',
+        unit: 'rows',
+        threshold: POWER_LIMITS.rows,
+        measured: 260_000,
+        lowerBound: true,
+      },
+    });
+    expect((partialErr as { data: { recovery: { hint: string } } }).data.recovery.hint).toMatch(
+      /bounding box/i,
+    );
+
+    let exactErr: unknown;
+    try {
+      normalizeRegion(
+        RegionPayloadSchema.parse({ type: 'FeatureCollection', features: [cell, cell] }),
+        regionReq,
+        access,
+      );
+    } catch (error) {
+      exactErr = error;
+    }
+    expect(exactErr).toMatchObject({
+      data: {
+        reason: 'dataset_limit',
+        limit: 'rows',
+        unit: 'rows',
+        threshold: POWER_LIMITS.rows,
+        measured: 260_000,
+      },
+    });
+    expect((exactErr as { data: Record<string, unknown> }).data.lowerBound).toBeUndefined();
+  }, 15_000);
 });

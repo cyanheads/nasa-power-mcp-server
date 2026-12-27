@@ -7,10 +7,25 @@ import { POWER_LIMITS } from '@/config/server-config.js';
 import { ComparisonOutputSchema } from '@/mcp-server/tools/definitions/comparison-contracts.js';
 import { createCanvasService } from '@/services/canvas/canvas-service.js';
 import { formatFaithfully } from '@/services/canvas/format.js';
+import type { SplitPlan } from '@/services/canvas/inline-split.js';
 import { normalizePoint, PointPayloadSchema } from '@/services/power/normalize.js';
 import { aliasMembership } from '@/services/power/presets.js';
 import { PowerRequestSchema } from '@/services/power/types.js';
+import { markdownText } from '../../markdown-text.js';
 import { dataset, nativeFixture } from './fixture.js';
+
+function expandSplitPlan(plan: SplitPlan): Record<string, unknown>[] {
+  const skipped = new Set((plan.skip ?? []).map(([g, w]) => `${g}:${w}`));
+  const calls: Record<string, unknown>[] = [];
+  for (let gi = 0; gi < plan.groups.length; gi++) {
+    for (let wi = 0; wi < plan.windows.length; wi++) {
+      if (skipped.has(`${gi}:${wi}`)) continue;
+      calls.push({ ...plan.groups[gi], ...plan.windows[wi] });
+    }
+  }
+  expect(calls).toHaveLength(plan.callCount);
+  return calls;
+}
 
 function renderedLength(value: object): number {
   return formatFaithfully(value).reduce((total, block) => total + block.text.length, 0);
@@ -474,16 +489,21 @@ describe('complete analytical response budget', () => {
       fixture.service.presentPoint(data, canvasId, fixture.ctx, 'nasa_power_get_climatology');
     const tables = async (canvasId: string) =>
       (await fixture.provider.describe(canvasId, fixture.ctx)).length;
-    const refusal = {
-      message: 'Analytical workspace memory or table capacity is exhausted.',
+    const tableRefusal = (heldTables: number) => ({
+      message: expect.stringContaining(
+        `heldTables: ${heldTables}\nmaxTables: ${POWER_LIMITS.tablesPerCanvas}\nrequiredTables: 2`,
+      ),
       data: {
         reason: 'canvas_capacity_exhausted',
+        heldTables,
+        maxTables: POWER_LIMITS.tablesPerCanvas,
+        requiredTables: 2,
         recovery: {
-          hint: 'Reuse a canvas_id already returned to you, or wait for staged tables to expire before retrying.',
+          hint: expect.stringContaining('Omit canvas_id'),
         },
         retryable: true,
       },
-    };
+    });
     /** Four summary stages reach the cap exactly; a fifth would need two more. */
     const first = await stage(summarized);
     expect(first.summaryDataset?.canvas_id).toBe(first.dataset?.canvas_id);
@@ -491,7 +511,14 @@ describe('complete analytical response budget', () => {
     for (let index = 1; index < POWER_LIMITS.tablesPerCanvas / 2; index++)
       await stage(summarized, full);
     expect(await tables(full)).toBe(POWER_LIMITS.tablesPerCanvas);
-    await expect(stage(summarized, full)).rejects.toMatchObject(refusal);
+    const fullErr = await stage(summarized, full).catch((error) => error);
+    expect(fullErr).toMatchObject(tableRefusal(POWER_LIMITS.tablesPerCanvas));
+    expect((fullErr as { data: { recovery: { hint: string } } }).data.recovery.hint).toContain(
+      'nasa_power_dataframe_drop',
+    );
+    expect((fullErr as { data: { recovery: { hint: string } } }).data.recovery.hint).not.toMatch(
+      /reuse a canvas_id/i,
+    );
     expect(await tables(full)).toBe(POWER_LIMITS.tablesPerCanvas);
     /** At seven tables a summary stage would make nine, while an observation-only stage fits. */
     const single = await stage(observed);
@@ -499,7 +526,9 @@ describe('complete analytical response budget', () => {
     const seven = single.dataset!.canvas_id;
     for (let index = 0; index < 3; index++) await stage(summarized, seven);
     expect(await tables(seven)).toBe(POWER_LIMITS.tablesPerCanvas - 1);
-    await expect(stage(summarized, seven)).rejects.toMatchObject(refusal);
+    await expect(stage(summarized, seven)).rejects.toMatchObject(
+      tableRefusal(POWER_LIMITS.tablesPerCanvas - 1),
+    );
     expect(await tables(seven)).toBe(POWER_LIMITS.tablesPerCanvas - 1);
     const last = await stage(observed, seven);
     expect(last.summaryDataset).toBeUndefined();
@@ -777,5 +806,367 @@ describe('complete analytical response budget', () => {
     expect(stagedRegion.summaryDataset).toBeDefined();
     expect(stagedRegion.summaryCount).toBe(20);
     expect(measure({ ...stagedRegion, notice })).toBeLessThanOrEqual(40_000);
+  });
+
+  describe('structured dataset_limit bounds and recoveries (#62)', () => {
+    it('splits present() workload bounds into exact rows, summary rows, columns, and rowBytes', async () => {
+      const overRows = dataset(1);
+      overRows.rows = Array(POWER_LIMITS.rows + 1).fill(overRows.rows[0]);
+      const rowsErr = await fixture.service
+        .present(overRows, undefined, fixture.ctx, 'nasa_power_get_timeseries')
+        .catch((error) => error);
+      expect(rowsErr).toMatchObject({
+        data: {
+          reason: 'dataset_limit',
+          limit: 'rows',
+          unit: 'rows',
+          threshold: POWER_LIMITS.rows,
+          measured: POWER_LIMITS.rows + 1,
+        },
+      });
+      expect(rowsErr.data.lowerBound).toBeUndefined();
+      expect(rowsErr.message).toContain('Normalized dataset exceeds the observation row limit.');
+      expect(rowsErr.message).toContain('limit: rows');
+
+      const overRelated = dataset(1);
+      const summaryRow = { parameter: 'T2M', summaryIndex: 0 };
+      const relatedErr = await fixture.service
+        .present(overRelated, undefined, fixture.ctx, 'nasa_power_get_region', {}, [
+          {
+            key: 'summaries',
+            table: 'summaries_1',
+            rows: Array(POWER_LIMITS.rows + 1).fill(summaryRow),
+            columns: [
+              { name: 'parameter', type: 'VARCHAR', nullable: true },
+              { name: 'summaryIndex', type: 'INTEGER', nullable: true },
+            ],
+          },
+        ])
+        .catch((error) => error);
+      expect(relatedErr).toMatchObject({
+        data: {
+          reason: 'dataset_limit',
+          limit: 'rows',
+          unit: 'rows',
+          threshold: POWER_LIMITS.rows,
+          measured: POWER_LIMITS.rows + 1,
+        },
+      });
+      expect(relatedErr.data.lowerBound).toBeUndefined();
+      expect(relatedErr.message).toContain('Normalized summary table exceeds the row limit.');
+
+      const overCols = dataset(1);
+      overCols.parameters = Array.from({ length: POWER_LIMITS.columns + 1 }, (_, i) => ({
+        code: `P${i}`,
+        valueKind: 'number' as const,
+        extra: {},
+      }));
+      const colsErr = await fixture.service
+        .present(overCols, undefined, fixture.ctx, 'nasa_power_get_climatology')
+        .catch((error) => error);
+      expect(colsErr).toMatchObject({
+        data: {
+          reason: 'dataset_limit',
+          limit: 'columns',
+          unit: 'columns',
+          threshold: POWER_LIMITS.columns,
+          measured: POWER_LIMITS.columns + 1,
+        },
+      });
+      expect(colsErr.data.lowerBound).toBeUndefined();
+      expect(colsErr.message).toContain('Normalized dataset exceeds the scientific column limit.');
+      expect(colsErr.data.recovery.hint).toMatch(/fewer parameters/i);
+
+      const overBytes = dataset(2);
+      const pad = 'x'.repeat(17 * 1024 * 1024);
+      overBytes.rows = [
+        { ...overBytes.rows[0]!, T2M: pad as unknown as number },
+        { ...overBytes.rows[1]!, T2M: pad as unknown as number },
+      ];
+      const bytesErr = await fixture.service
+        .present(overBytes, undefined, fixture.ctx, 'nasa_power_get_timeseries')
+        .catch((error) => error);
+      expect(bytesErr).toMatchObject({
+        data: {
+          reason: 'dataset_limit',
+          limit: 'rowBytes',
+          unit: 'bytes',
+          threshold: POWER_LIMITS.rowBytes,
+        },
+      });
+      expect(bytesErr.data.measured).toBeGreaterThan(POWER_LIMITS.rowBytes);
+      expect(bytesErr.data.lowerBound).toBeUndefined();
+      expect(bytesErr.message).toContain(
+        'Normalized dataset exceeds the analytical row byte limit.',
+      );
+    });
+
+    it('reports exact inlineCharacters on metadata overflow and preview overflow', async () => {
+      const overMeta = dataset(2);
+      overMeta.parameters[0] = {
+        ...overMeta.parameters[0]!,
+        longName: 'x'.repeat(40_001),
+      };
+      const metaErr = await fixture.service
+        .present(overMeta, undefined, fixture.ctx, 'nasa_power_get_timeseries')
+        .catch((error) => error);
+      expect(metaErr).toMatchObject({
+        data: {
+          reason: 'dataset_limit',
+          limit: 'inlineCharacters',
+          unit: 'characters',
+          threshold: POWER_LIMITS.inlineCharacters,
+        },
+      });
+      expect(metaErr.data.measured).toBeGreaterThan(POWER_LIMITS.inlineCharacters);
+      expect(metaErr.data.lowerBound).toBeUndefined();
+      expect(metaErr.message).toContain(
+        'Scientific metadata exceeds the complete response budget.',
+      );
+      expect(metaErr.message).toContain('limit: inlineCharacters');
+
+      /** Metadata fits alone, but one observation row + handle crosses 40,000 characters. */
+      const overPreview = dataset(2);
+      const emptySize = measure({ ...overPreview, rows: [], rowCount: 2, dataset: null });
+      const padLen = POWER_LIMITS.inlineCharacters - emptySize - 50;
+      overPreview.parameters[0] = {
+        ...overPreview.parameters[0]!,
+        longName: 'x'.repeat(padLen),
+      };
+      expect(measure({ ...overPreview, rows: [], rowCount: 2, dataset: null })).toBeLessThanOrEqual(
+        POWER_LIMITS.inlineCharacters,
+      );
+      const previewErr = await fixture.service
+        .present(overPreview, undefined, fixture.ctx, 'nasa_power_get_timeseries')
+        .catch((error) => error);
+      expect(previewErr).toMatchObject({
+        data: {
+          reason: 'dataset_limit',
+          limit: 'inlineCharacters',
+          unit: 'characters',
+          threshold: POWER_LIMITS.inlineCharacters,
+        },
+      });
+      expect(previewErr.data.measured).toBeGreaterThan(POWER_LIMITS.inlineCharacters);
+      expect(previewErr.data.lowerBound).toBeUndefined();
+      expect(previewErr.message).toContain(
+        'Scientific metadata and one complete observation exceed the response budget.',
+      );
+    });
+
+    it('reports exact inlineCharacters on post-stage overflow when !fitsInline, and keeps fitsInline fallback', async () => {
+      /** Force actual canvasId to be longer than placeholder so post-stage check fails after preview fit. */
+      const longCanvasId = 'canvas_long_id_for_post_stage_overflow_check';
+      const origAcquire = fixture.canvas.acquire.bind(fixture.canvas);
+      const acquireSpy = vi.spyOn(fixture.canvas, 'acquire').mockImplementation(async (...args) => {
+        const instance = await origAcquire(...args);
+        return new Proxy(instance, {
+          get(target, prop, receiver) {
+            if (prop === 'canvasId') return longCanvasId;
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      });
+      try {
+        /** dataset(400) does not fit inline, so it stages; size 1-row preview between placeholder and longCanvasId. */
+        const probeInput = dataset(400);
+        probeInput.parameters[0] = { ...probeInput.parameters[0]!, longName: '' };
+        const probe = await fixture.service.present(
+          probeInput,
+          undefined,
+          fixture.ctx,
+          'nasa_power_get_timeseries',
+        );
+        expect(probe.dataset).not.toBeNull();
+        const placeholderDiff = longCanvasId.length - 10;
+        const oneRowWithLong = measure({ ...probe, rows: probe.rows.slice(0, 1) });
+        const room =
+          POWER_LIMITS.inlineCharacters - oneRowWithLong + Math.floor(placeholderDiff / 2);
+        const edge = dataset(400);
+        edge.parameters[0] = {
+          ...edge.parameters[0]!,
+          longName: 'x'.repeat(room),
+        };
+        const postStageErr = await fixture.service
+          .present(edge, undefined, fixture.ctx, 'nasa_power_get_timeseries')
+          .catch((error) => error);
+        expect(postStageErr).toMatchObject({
+          data: {
+            reason: 'dataset_limit',
+            limit: 'inlineCharacters',
+            unit: 'characters',
+            threshold: POWER_LIMITS.inlineCharacters,
+          },
+        });
+        expect(postStageErr.data.measured).toBeGreaterThan(POWER_LIMITS.inlineCharacters);
+        expect(postStageErr.data.lowerBound).toBeUndefined();
+        expect(postStageErr.message).toContain(
+          'The complete staged response exceeds the response budget.',
+        );
+      } finally {
+        acquireSpy.mockRestore();
+      }
+
+      /** Characterization: when fitsInline is true with explicit canvas_id, handle overflow falls back inline. */
+      const seed = await fixture.service.present(
+        dataset(400),
+        undefined,
+        fixture.ctx,
+        'nasa_power_get_timeseries',
+      );
+      const liveCanvasId = seed.dataset!.canvas_id;
+      const small = dataset(1);
+      small.parameters[0] = { ...small.parameters[0]!, longName: '' };
+      const inlineSize = measure({ ...small, rowCount: 1, dataset: null });
+      small.parameters[0] = {
+        ...small.parameters[0]!,
+        longName: 'x'.repeat(POWER_LIMITS.inlineCharacters - inlineSize - 10),
+      };
+      const fallback = await fixture.service.present(
+        small,
+        liveCanvasId,
+        fixture.ctx,
+        'nasa_power_get_timeseries',
+      );
+      expect(fallback.dataset).toBeNull();
+      expect(fallback.rows).toHaveLength(1);
+    });
+  });
+
+  describe('captured comparison parameter-group splits and compact splitPlan (#58, #65)', () => {
+    /** Slices the first `count` sites from captured `comparison-full.json`, optionally sorted by `T2M`. */
+    async function capturedSites(count: number, sorted = false) {
+      const captured = await capturedComparison();
+      const kept = new Set(Array.from({ length: count }, (_, i) => `location_${i + 1}`));
+      const locations = captured.locations
+        .filter((loc) => kept.has(loc.locationId))
+        .map((loc, idx) => ({ ...loc, sortMetric: sorted ? idx + 1 : null }));
+      return {
+        ...captured,
+        request: {
+          ...captured.request,
+          locations: captured.request.locations.slice(0, count),
+          ...(sorted ? { sort: { parameter: 'T2M', direction: 'desc' as const } } : {}),
+        },
+        metadata: {
+          ...captured.metadata,
+          endpointUrls: locations.map((loc) => loc.metadata.endpointUrl),
+        },
+        locations,
+        summaries: captured.summaries.filter((s) => kept.has(s.locationId)),
+        sort: sorted
+          ? {
+              parameter: 'T2M',
+              direction: 'desc' as const,
+              criterion: 'source_ANN' as const,
+              nulls: 'last' as const,
+              ties: 'input_order' as const,
+            }
+          : null,
+        possibleSharedGridCell: [],
+        rows: captured.rows.filter((row) => kept.has(String(row.locationId))),
+      };
+    }
+
+    it('splits captured 3-site, 5-site sorted, 7-site, and 9-site comparisons inline and matches compact splitPlan', async () => {
+      const inlineOnly = createCanvasService({
+        storage: createInMemoryStorage(),
+        config: { maxCanvasesPerProcess: 8, dataframeDropEnabled: false },
+      });
+      try {
+        // 3 sites unsorted: 2 parameter-group calls keeping all 3 sites together
+        const s3 = await capturedSites(3);
+        const full3 = await inlineOnly
+          .presentComparison(s3, undefined, fixture.ctx, 'nasa_power_compare_locations')
+          .catch((e) => e);
+        expect(full3.data.reason).toBe('canvas_required');
+        expect(full3.data.calls).toHaveLength(2);
+        for (const call of full3.data.calls) expect(Object.keys(call)).toEqual(['selection']);
+
+        const compact3 = await inlineOnly
+          .presentComparison(
+            s3,
+            undefined,
+            fixture.ctx,
+            'nasa_power_compare_locations',
+            undefined,
+            undefined,
+            undefined,
+            true,
+          )
+          .catch((e) => e);
+        expect(compact3.data.reason).toBe('canvas_required');
+        expect(compact3.data.calls).toBeUndefined();
+        expect(compact3.data.splitPlan).toBeDefined();
+        expect(expandSplitPlan(compact3.data.splitPlan)).toEqual(full3.data.calls);
+        const rendered3 = markdownText(compact3.message);
+        expect(rendered3).toContain('splitPlan.callCount: 2');
+        expect(rendered3).toContain(
+          `splitPlan.groups[0]: ${JSON.stringify(compact3.data.splitPlan.groups[0])}`,
+        );
+        expect(rendered3).not.toContain('splitPlan.groups[0].selection');
+
+        // 5 sites sorted by T2M: falls back to 2 site groups × 2 param groups = 4 calls, T2M pinned in each
+        const s5Sorted = await capturedSites(5, true);
+        const full5 = await inlineOnly
+          .presentComparison(s5Sorted, undefined, fixture.ctx, 'nasa_power_compare_locations')
+          .catch((e) => e);
+        expect(full5.data.calls).toHaveLength(4);
+        for (const call of full5.data.calls as {
+          locations: unknown[];
+          selection: { parameters: string[] };
+        }[]) {
+          expect(call.locations.length).toBeGreaterThanOrEqual(2);
+          expect(call.selection.parameters).toContain('T2M');
+        }
+
+        // 7 sites and 9 sites: combined site × parameter split picks fewest calls (6 calls each)
+        for (const count of [7, 9]) {
+          const sample = await capturedSites(count);
+          const full = await inlineOnly
+            .presentComparison(sample, undefined, fixture.ctx, 'nasa_power_compare_locations')
+            .catch((e) => e);
+          const compact = await inlineOnly
+            .presentComparison(
+              sample,
+              undefined,
+              fixture.ctx,
+              'nasa_power_compare_locations',
+              undefined,
+              undefined,
+              undefined,
+              true,
+            )
+            .catch((e) => e);
+          expect(full.data.calls).toHaveLength(6);
+          expect(compact.data.calls).toBeUndefined();
+          expect(expandSplitPlan(compact.data.splitPlan)).toEqual(full.data.calls);
+        }
+
+        // No viable split keeps calls: [] even when compactSplit is true, and metadata > 40k still throws dataset_limit
+        const noSplit = await inlineOnly
+          .present(dataset(), undefined, fixture.ctx, 'nasa_power_get_timeseries', {
+            compactSplit: true,
+          })
+          .catch((e) => e);
+        expect(noSplit.data).toMatchObject({ reason: 'canvas_required', calls: [] });
+        expect(noSplit.data.splitPlan).toBeUndefined();
+
+        const overMeta = dataset(2);
+        overMeta.parameters[0] = { ...overMeta.parameters[0]!, longName: 'x'.repeat(40_001) };
+        const metaErr = await inlineOnly
+          .present(overMeta, undefined, fixture.ctx, 'nasa_power_get_timeseries', {
+            compactSplit: true,
+          })
+          .catch((e) => e);
+        expect(metaErr.data).toMatchObject({
+          reason: 'dataset_limit',
+          limit: 'inlineCharacters',
+        });
+      } finally {
+        await inlineOnly.shutdown();
+      }
+    });
   });
 });

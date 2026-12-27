@@ -11,7 +11,12 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { POWER_LIMITS, type ServerConfig } from '@/config/server-config.js';
-import { type ObservationRow, type PowerDataset, powerError } from '../power/index.js';
+import {
+  type DatasetLimitSurface,
+  datasetLimitError,
+  type ObservationRow,
+  type PowerDataset,
+} from '../power/index.js';
 import { canvasError, safeCanvasError } from './errors.js';
 import { formatFaithfully } from './format.js';
 import {
@@ -27,6 +32,9 @@ import {
 } from './inline-split.js';
 import {
   type ComparisonDataset,
+  type DescribedProvenance,
+  type DescribedTable,
+  type DescribeResult,
   type PresentableDataset,
   type PresentedDataset,
   type Provenance,
@@ -133,12 +141,17 @@ type TableRecord = {
   columns: ScientificColumn[];
   provenance: Provenance;
   cleanup: boolean;
+  /** Registration batch linking an observation table with its sibling summary tables. */
+  registrationId: string;
+  role: 'observation' | 'summary';
 };
 type CanvasRecord = {
   id: string;
   tenant: string;
   ctx: Context;
   created: number;
+  /** Last known canvas-level sliding expiry ISO timestamp, updated on acquire/op without sliding on read. */
+  expiresAt?: string;
   busy: boolean;
   pending: boolean;
   tables: Map<string, TableRecord>;
@@ -190,6 +203,8 @@ export type PresentOptions = {
   splitNotice?: string | undefined;
   /** Facts a split refusal carries beside its split, such as inputs left unfetched. */
   refusal?: Record<string, unknown> | undefined;
+  /** When true and a split exists, emit factored `splitPlan` instead of full `calls`. */
+  compactSplit?: boolean | undefined;
 };
 /** Service dependencies; native lifecycle settings are supplied to the framework at startup. */
 export type CanvasServiceOptions = {
@@ -243,7 +258,8 @@ export class CanvasService {
   /**
    * Verify a caller-supplied canvas token before producer admission or upstream requests.
    * No-op when `canvasId` is omitted or the analytical workspace is disabled. Verifies ownership,
-   * `!pending`, and live `CanvasRegistry` status (catching sliding-TTL expiry pre-sweep) without
+   * `!pending`, pre-sweep sliding and absolute expiry, and live provider existence via
+   * `provider.describe()` without calling `acquire()` or sliding canvas TTL, and without
    * rejecting for `canvas_busy` or table/byte caps.
    */
   async verifyCanvasToken(canvasId: string | undefined, ctx: Context): Promise<void> {
@@ -251,10 +267,16 @@ export class CanvasService {
     this.assertRunning();
     ctx.signal.throwIfAborted();
     const record = this.records.get(canvasId);
-    if (!record || record.tenant !== ctx.tenantId || record.pending)
+    if (
+      !record ||
+      record.tenant !== ctx.tenantId ||
+      record.pending ||
+      this.now() >= Date.parse(this.canvasExpiresAt(record))
+    )
       throw canvasError('canvas_not_found', 'Canvas not found or expired.');
+    if (record.busy) return;
     try {
-      await this.canvas.acquire(canvasId, ctx, { signal: ctx.signal });
+      await this.canvas.getProvider().describe(canvasId, record.ctx, { signal: ctx.signal });
     } catch (error) {
       safeCanvasError(error);
     }
@@ -458,6 +480,7 @@ export class CanvasService {
     lease?: ProducerLease,
     notice?: string,
     splitNotice?: string,
+    compactSplit?: boolean,
   ) {
     const { deferredLocations } = dataset;
     const activeNotice = composeNotices(notice);
@@ -467,6 +490,7 @@ export class CanvasService {
       notice: activeNotice,
       splitNotice: composeNotices(splitNotice),
       refusal: deferredLocations?.length ? { deferredLocations } : undefined,
+      compactSplit,
     };
     if (this.observationsFit(dataset, activeNotice))
       return this.present(dataset, canvasId, ctx, sourceTool, options);
@@ -502,12 +526,14 @@ export class CanvasService {
     lease?: ProducerLease,
     notice?: string,
     splitNotice?: string,
+    compactSplit?: boolean,
   ) {
     return this.presentSummarized(dataset, canvasId, ctx, sourceTool, {
       lease,
       split: regionSplit(dataset),
       notice: composeNotices(notice),
       splitNotice: composeNotices(splitNotice),
+      compactSplit,
     });
   }
 
@@ -520,12 +546,14 @@ export class CanvasService {
     lease?: ProducerLease,
     notice?: string,
     splitNotice?: string,
+    compactSplit?: boolean,
   ) {
     return this.presentSummarized(dataset, canvasId, ctx, sourceTool, {
       lease,
       split: pointSplit(dataset),
       notice: composeNotices(notice),
       splitNotice: composeNotices(splitNotice),
+      compactSplit,
     });
   }
 
@@ -606,22 +634,50 @@ export class CanvasService {
   ): Promise<PresentedDataset<T>> {
     this.assertRunning();
     ctx.signal.throwIfAborted();
-    const serialized = JSON.stringify(dataset.rows);
-    const bytes = Buffer.byteLength(serialized);
-    const relatedBytes = related.reduce(
-      (sum, item) => sum + Buffer.byteLength(JSON.stringify(item.rows)),
-      0,
-    );
-    if (
-      dataset.rows.length > POWER_LIMITS.rows ||
-      bytes + relatedBytes > POWER_LIMITS.rowBytes ||
-      related.some((item) => item.rows.length > POWER_LIMITS.rows) ||
-      dataset.parameters.length > POWER_LIMITS.columns
-    )
-      throw powerError(
-        'dataset_limit',
-        'Normalized dataset exceeds the analytical workload limit.',
-      );
+    const surface = this.surfaceForTool(sourceTool);
+    if (dataset.rows.length > POWER_LIMITS.rows)
+      throw datasetLimitError({
+        message: 'Normalized dataset exceeds the observation row limit.',
+        limit: 'rows',
+        unit: 'rows',
+        threshold: POWER_LIMITS.rows,
+        measured: dataset.rows.length,
+        surface,
+      });
+    const maxRelatedRows = related.reduce((max, item) => Math.max(max, item.rows.length), 0);
+    if (maxRelatedRows > POWER_LIMITS.rows)
+      throw datasetLimitError({
+        message: 'Normalized summary table exceeds the row limit.',
+        limit: 'rows',
+        unit: 'rows',
+        threshold: POWER_LIMITS.rows,
+        measured: maxRelatedRows,
+        surface,
+      });
+    if (dataset.parameters.length > POWER_LIMITS.columns)
+      throw datasetLimitError({
+        message: 'Normalized dataset exceeds the scientific column limit.',
+        limit: 'columns',
+        unit: 'columns',
+        threshold: POWER_LIMITS.columns,
+        measured: dataset.parameters.length,
+        surface,
+      });
+    const bytes = Buffer.byteLength(JSON.stringify(dataset.rows));
+    const relatedEntries = related.map((item) => ({
+      item,
+      bytes: Buffer.byteLength(JSON.stringify(item.rows)),
+    }));
+    const relatedBytes = relatedEntries.reduce((sum, entry) => sum + entry.bytes, 0);
+    if (bytes + relatedBytes > POWER_LIMITS.rowBytes)
+      throw datasetLimitError({
+        message: 'Normalized dataset exceeds the analytical row byte limit.',
+        limit: 'rowBytes',
+        unit: 'bytes',
+        threshold: POWER_LIMITS.rowBytes,
+        measured: bytes + relatedBytes,
+        surface,
+      });
     options.lease?.rowBytes(bytes + relatedBytes);
     const baseNotice = composeNotices(options.notice);
     const splitMeasured = withNotice(composeNotices(options.splitNotice));
@@ -635,12 +691,39 @@ export class CanvasService {
     };
     const canvas = this.canvas;
     if (fitsInline && (!canvasId || !canvas)) return emitInline();
-    if (!fitsInline && !this.fits(measured({ ...inline, rows: [] })))
-      throw powerError(
-        'dataset_limit',
-        'Scientific metadata exceeds the complete response budget.',
+    if (!fitsInline) {
+      const metadataEnvelope = measured({ ...inline, rows: [] });
+      if (!this.fits(metadataEnvelope))
+        throw datasetLimitError({
+          message: 'Scientific metadata exceeds the complete response budget.',
+          limit: 'inlineCharacters',
+          unit: 'characters',
+          threshold: POWER_LIMITS.inlineCharacters,
+          measured: this.responseCharacters(metadataEnvelope),
+          surface,
+        });
+    }
+    if (!canvas) {
+      const rowCount = dataset.rows.length;
+      const split = await (options.split ?? prefixSplit(dataset))(
+        (candidate) => this.fits(splitMeasured(candidate)),
+        ctx.signal,
       );
-    if (fitsInline && canvasId && canvas) {
+      const compact = Boolean(options.compactSplit && split.splitPlan);
+      const recovery = splitRecovery(rowCount, split, compact);
+      throw canvasError(
+        'canvas_required',
+        'This complete dataset requires an analytical workspace.',
+        baseNotice === undefined ? recovery : `${recovery} ${baseNotice}`,
+        {
+          rowCount,
+          inlineRows: split.inlineRows,
+          ...options.refusal,
+          ...(compact ? { splitPlan: split.splitPlan } : { calls: split.calls }),
+        },
+      );
+    }
+    if (fitsInline && canvasId) {
       await this.reconcile();
       await this.verifyCanvasToken(canvasId, ctx);
       if (dataset.rows.length === 0)
@@ -661,28 +744,15 @@ export class CanvasService {
       if (!chosen) return emitInline(INLINE_HANDLE_BUDGET_NOTICE);
       preview = chosen;
     } else {
-      preview = this.preview(dataset.rows, sample);
-    }
-    if (!canvas) {
-      const rowCount = dataset.rows.length;
-      const split = (options.split ?? prefixSplit(dataset))((candidate) =>
-        this.fits(splitMeasured(candidate)),
-      );
-      const recovery = splitRecovery(rowCount, split);
-      throw canvasError(
-        'canvas_required',
-        'This complete dataset requires an analytical workspace.',
-        baseNotice === undefined ? recovery : `${recovery} ${baseNotice}`,
-        { rowCount, inlineRows: split.inlineRows, ...options.refusal, calls: split.calls },
-      );
+      preview = this.preview(dataset.rows, sample, surface);
     }
     if (!fitsInline) {
       await this.reconcile();
       ctx.signal.throwIfAborted();
     }
-    let record: CanvasRecord;
+    let reserved: { kind: 'reserved'; record: CanvasRecord } | { kind: 'canvas_count_exhausted' };
     try {
-      record = this.reserve(
+      reserved = this.reserve(
         canvasId,
         ctx,
         table,
@@ -690,10 +760,7 @@ export class CanvasService {
         columns,
         dataset,
         sourceTool,
-        related,
-        options,
-        baseNotice,
-        splitMeasured,
+        relatedEntries,
       );
     } catch (error) {
       if (fitsInline && !ctx.signal.aborted && error instanceof McpError) {
@@ -708,6 +775,39 @@ export class CanvasService {
       }
       throw error;
     }
+    if (reserved.kind === 'canvas_count_exhausted') {
+      const rowCount = dataset.rows.length;
+      const split = await (options.split ?? prefixSplit(dataset))(
+        (candidate) => this.fits(splitMeasured(candidate)),
+        ctx.signal,
+      );
+      const compact = Boolean(options.compactSplit && split.splitPlan);
+      const baseRecovery = splitCapacityRecovery(
+        rowCount,
+        split,
+        this.config.dataframeDropEnabled,
+        compact,
+      );
+      const recovery =
+        split.calls.length && baseNotice !== undefined
+          ? `${baseRecovery} ${baseNotice}`
+          : baseRecovery;
+      const data = split.calls.length
+        ? {
+            rowCount,
+            inlineRows: split.inlineRows,
+            ...options.refusal,
+            ...(compact ? { splitPlan: split.splitPlan } : { calls: split.calls }),
+          }
+        : { rowCount, inlineRows: split.inlineRows, calls: [] };
+      throw canvasError(
+        'canvas_capacity_exhausted',
+        'The process or tenant canvas-count limit is exhausted.',
+        recovery,
+        data,
+      );
+    }
+    const record = reserved.record;
     const expiry = (instance: CanvasInstance, info: TableInfo) =>
       new Date(
         Math.min(Date.parse(info.expiresAt ?? instance.expiresAt), Date.parse(instance.expiresAt)),
@@ -732,11 +832,16 @@ export class CanvasService {
           });
         for (const name of [table, ...related.map((item) => item.table)])
           Object.assign(this.registration(record, name).provenance.envelope, references);
-        if (!this.fits(measured(output(instance.canvasId, expiry(instance, info), preview))))
-          throw powerError(
-            'dataset_limit',
-            'The complete staged response exceeds the response budget.',
-          );
+        const stagedEnvelope = measured(output(instance.canvasId, expiry(instance, info), preview));
+        if (!this.fits(stagedEnvelope))
+          throw datasetLimitError({
+            message: 'The complete staged response exceeds the response budget.',
+            limit: 'inlineCharacters',
+            unit: 'characters',
+            threshold: POWER_LIMITS.inlineCharacters,
+            measured: this.responseCharacters(stagedEnvelope),
+            surface,
+          });
       },
       related,
     );
@@ -761,9 +866,30 @@ export class CanvasService {
 
   /**
    * Inspect only the supplied canvas, including original scientific provenance. A whole-canvas
-   * describe returns every active table; the per-canvas table cap bounds its size.
+   * describe returns every active table; when `compactProvenance` is true without `table`, each
+   * producing call emits full provenance on one canonical table and references it via `sameAs` on
+   * sibling tables.
    */
-  describe(canvasId: string, input: { table?: string }, ctx: Context) {
+  describe(
+    canvasId: string,
+    input: { table?: string; compactProvenance?: false },
+    ctx: Context,
+  ): Promise<DescribeResult<Provenance>>;
+  describe(
+    canvasId: string,
+    input: { table: string; compactProvenance?: boolean },
+    ctx: Context,
+  ): Promise<DescribeResult<Provenance>>;
+  describe(
+    canvasId: string,
+    input: { table?: string; compactProvenance?: boolean },
+    ctx: Context,
+  ): Promise<DescribeResult<DescribedProvenance>>;
+  describe(
+    canvasId: string,
+    input: { table?: string; compactProvenance?: boolean },
+    ctx: Context,
+  ): Promise<DescribeResult<DescribedProvenance>> {
     return this.operate(canvasId, ctx, async (instance, record) => {
       const tables = await instance.describe({
         ...(input.table ? { tableName: input.table } : {}),
@@ -771,10 +897,20 @@ export class CanvasService {
       });
       if (input.table && !tables.length)
         throw canvasError('missing_table', 'The requested table is absent.');
-      const described = [];
-      for (const info of tables) {
+      const active = tables.flatMap((info) => {
         const staged = record.tables.get(info.name);
-        if (!staged || staged.cleanup) continue;
+        return staged && !staged.cleanup ? [{ info, staged }] : [];
+      });
+      const compact = !input.table && input.compactProvenance === true;
+      const canonicalByRegistration = new Map<string, string>();
+      if (compact) {
+        for (const { info, staged } of active) {
+          if (staged.role === 'observation' || !canonicalByRegistration.has(staged.registrationId))
+            canonicalByRegistration.set(staged.registrationId, info.name);
+        }
+      }
+      const described: DescribedTable[] = [];
+      for (const { info, staged } of active) {
         ctx.signal.throwIfAborted();
         const provenance = await this.storage.get<Provenance>(this.key(record, info.name), ctx);
         ctx.signal.throwIfAborted();
@@ -783,6 +919,17 @@ export class CanvasService {
             JsonRpcErrorCode.InternalError,
             'Staged table provenance is unavailable.',
           );
+        const canonicalTable = compact
+          ? canonicalByRegistration.get(staged.registrationId)
+          : undefined;
+        const describedProvenance: DescribedProvenance =
+          canonicalTable !== undefined && canonicalTable !== info.name
+            ? {
+                sourceTool: provenance.sourceTool,
+                createdAt: provenance.createdAt,
+                sameAs: canonicalTable,
+              }
+            : provenance;
         described.push({
           table: info.name,
           rowCount: info.rowCount,
@@ -797,7 +944,7 @@ export class CanvasService {
               ...(scientific?.valueKind === undefined ? {} : { valueKind: scientific.valueKind }),
             };
           }),
-          provenance,
+          provenance: describedProvenance,
         });
       }
       return { canvas_id: canvasId, expiresAt: instance.expiresAt, tables: described };
@@ -811,7 +958,7 @@ export class CanvasService {
    */
   async query(canvasId: string, input: { sql: string; rowLimit?: number }, ctx: Context) {
     const rowLimit = Math.min(input.rowLimit ?? 100, POWER_LIMITS.queryRows);
-    const notice =
+    const capNotice =
       input.rowLimit !== undefined && input.rowLimit > rowLimit
         ? 'The effective row limit is 1000; larger requested limits are capped.'
         : undefined;
@@ -839,6 +986,10 @@ export class CanvasService {
           truncated: result.truncated ?? false,
           countSemantics: result.truncated ? 'materialized_prefix' : 'exact',
         });
+        const continuationNotice = output.truncated
+          ? `Result truncated at ${output.shownCount} rows. To continue reading, ensure a deterministic ORDER BY that uniquely identifies each row, omit any trailing semicolon or -- comment, and append OFFSET ${output.shownCount} if the outer query has neither LIMIT nor OFFSET; if it already has LIMIT or OFFSET, adjust them in place by advancing OFFSET by ${output.shownCount} while respecting any overall LIMIT (omit any page-sized LIMIT equal to ${rowLimit} so truncated stays accurate). To size the full result, run SELECT COUNT(*) FROM (unpaged_query) over the unpaged query without a trailing semicolon or -- comment.`
+          : undefined;
+        const notice = composeNotices(capNotice, continuationNotice);
         if (notice) ctx.enrich.notice(notice);
         return output;
       });
@@ -971,6 +1122,22 @@ export class CanvasService {
     );
   }
 
+  /** Maximum character length across structured JSON and rendered text for one response. */
+  private responseCharacters(output: object): number {
+    return Math.max(
+      JSON.stringify(output).length,
+      formatFaithfully(output).reduce((sum, block) => sum + block.text.length, 0),
+    );
+  }
+
+  private surfaceForTool(sourceTool: string): DatasetLimitSurface {
+    if (sourceTool === 'nasa_power_get_timeseries') return 'point';
+    if (sourceTool === 'nasa_power_get_climatology') return 'climatology';
+    if (sourceTool === 'nasa_power_get_region') return 'region';
+    if (sourceTool === 'nasa_power_compare_locations') return 'comparison';
+    return 'generic';
+  }
+
   private tryPreview(
     rows: ObservationRow[],
     output: (preview: ObservationRow[]) => object,
@@ -985,13 +1152,26 @@ export class CanvasService {
   private preview(
     rows: ObservationRow[],
     output: (preview: ObservationRow[]) => object,
+    surface: DatasetLimitSurface,
   ): ObservationRow[] {
     const preview = this.tryPreview(rows, output);
     if (preview) return preview;
-    throw powerError(
-      'dataset_limit',
-      'Scientific metadata and one complete observation exceed the response budget.',
-    );
+    const candidate = output(rows.slice(0, 1));
+    throw datasetLimitError({
+      message: 'Scientific metadata and one complete observation exceed the response budget.',
+      limit: 'inlineCharacters',
+      unit: 'characters',
+      threshold: POWER_LIMITS.inlineCharacters,
+      measured: this.responseCharacters(candidate),
+      surface,
+    });
+  }
+
+  /** Current canvas expiry bounded by `absoluteCapMs`, read without sliding any TTL. */
+  private canvasExpiresAt(record: CanvasRecord): string {
+    const absolute = record.created + this.canvasLimits.absoluteCapMs;
+    const tracked = record.expiresAt ? Date.parse(record.expiresAt) : absolute;
+    return new Date(Math.min(tracked, absolute)).toISOString();
   }
 
   private reserve<T extends PresentableDataset>(
@@ -1002,62 +1182,82 @@ export class CanvasService {
     columns: ScientificColumn[],
     dataset: T,
     sourceTool: string,
-    related: SummaryTable[] = [],
-    options: PresentOptions = {},
-    baseNotice?: string,
-    splitMeasured: (output: object) => object = (output) => output,
-  ): CanvasRecord {
+    relatedEntries: { item: SummaryTable; bytes: number }[] = [],
+  ): { kind: 'reserved'; record: CanvasRecord } | { kind: 'canvas_count_exhausted' } {
     this.assertRunning();
     const records = [...this.records.values()];
     let record = id ? this.records.get(id) : undefined;
-    if (id && (!record || record.tenant !== ctx.tenantId || record.pending))
+    if (
+      id &&
+      (!record ||
+        record.tenant !== ctx.tenantId ||
+        record.pending ||
+        this.now() >= Date.parse(this.canvasExpiresAt(record)))
+    )
       throw canvasError('canvas_not_found', 'Canvas not found or expired.');
+    const canvasBytes = (item: CanvasRecord) =>
+      [...item.tables.values()].reduce((subtotal, entry) => subtotal + entry.bytes, 0);
     const retained = (items: CanvasRecord[]) =>
-      items.reduce(
-        (sum, item) =>
-          sum + [...item.tables.values()].reduce((subtotal, entry) => subtotal + entry.bytes, 0),
-        0,
-      );
+      items.reduce((sum, item) => sum + canvasBytes(item), 0);
     const tenantRecords = records.filter((item) => item.tenant === ctx.tenantId);
-    const relatedBytes = related.reduce(
-      (sum, item) => sum + Buffer.byteLength(JSON.stringify(item.rows)),
-      0,
-    );
+    const relatedBytes = relatedEntries.reduce((sum, entry) => sum + entry.bytes, 0);
+    const requiredBytes = bytes + relatedBytes;
+    const requiredTables = 1 + relatedEntries.length;
     if (
       !record &&
       (records.length >= this.config.maxCanvasesPerProcess ||
         tenantRecords.length >= this.canvasLimits.maxCanvasesPerTenant)
-    ) {
-      const rowCount = dataset.rows.length;
-      const split = (options.split ?? prefixSplit(dataset))((candidate) =>
-        this.fits(splitMeasured(candidate)),
-      );
-      const baseRecovery = splitCapacityRecovery(rowCount, split, this.config.dataframeDropEnabled);
-      const recovery =
-        split.calls.length && baseNotice !== undefined
-          ? `${baseRecovery} ${baseNotice}`
-          : baseRecovery;
-      const data = split.calls.length
-        ? { rowCount, inlineRows: split.inlineRows, ...options.refusal, calls: split.calls }
-        : { rowCount, inlineRows: split.inlineRows, calls: [] };
-      throw canvasError(
-        'canvas_capacity_exhausted',
-        'The process or tenant canvas-count limit is exhausted.',
-        recovery,
-        data,
-      );
-    }
+    )
+      return { kind: 'canvas_count_exhausted' };
     if (record?.busy)
       throw canvasError('canvas_busy', 'Another operation is active on this canvas.');
-    if (
-      retained(records) + bytes + relatedBytes > POWER_LIMITS.processRetainedBytes ||
-      retained(tenantRecords) + bytes + relatedBytes > POWER_LIMITS.tenantRetainedBytes ||
-      (record && record.tables.size + 1 + related.length > POWER_LIMITS.tablesPerCanvas)
-    )
+    const retainedScope =
+      retained(tenantRecords) + requiredBytes > POWER_LIMITS.tenantRetainedBytes
+        ? ('tenant' as const)
+        : retained(records) + requiredBytes > POWER_LIMITS.processRetainedBytes
+          ? ('process' as const)
+          : undefined;
+    if (retainedScope) {
+      const limitBytes =
+        retainedScope === 'tenant'
+          ? POWER_LIMITS.tenantRetainedBytes
+          : POWER_LIMITS.processRetainedBytes;
+      const message =
+        retainedScope === 'tenant'
+          ? 'Tenant retained analytical staging memory limit is exhausted.'
+          : 'Process retained analytical staging memory limit is exhausted.';
+      const recovery = this.config.dataframeDropEnabled
+        ? record
+          ? 'Drop unneeded staged tables with nasa_power_dataframe_drop, narrow the request (smaller date window, region, fewer parameters or locations) so it fits inline or requires less retained memory, or wait for staged tables to expire before retrying; waiting for expiry may still not free enough capacity if the request is large or other workspaces hold retained memory.'
+          : 'Narrow the request (smaller date window, region, fewer parameters or locations) so it fits inline or requires less retained memory, drop unneeded staged tables on any live canvas you hold with nasa_power_dataframe_drop, or wait for staged tables to expire before retrying; waiting for expiry may still not free enough capacity if the request is large or other workspaces hold retained memory.'
+        : 'Narrow the request (smaller date window, region, fewer parameters or locations) so it fits inline or requires less retained memory, or wait for staged tables to expire before retrying; waiting for expiry may still not free enough capacity if the request is large or other workspaces hold retained memory.';
+      throw canvasError('canvas_capacity_exhausted', message, recovery, {
+        scope: retainedScope,
+        limitBytes,
+        requiredBytes,
+        ...(record
+          ? {
+              canvasRetainedBytes: canvasBytes(record),
+              canvasExpiresAt: this.canvasExpiresAt(record),
+            }
+          : {}),
+      });
+    }
+    if (record && record.tables.size + requiredTables > POWER_LIMITS.tablesPerCanvas) {
+      const recovery = this.config.dataframeDropEnabled
+        ? 'Omit canvas_id to stage on a new canvas, pass a different live canvas_id with available table slots, drop unneeded tables on this canvas with nasa_power_dataframe_drop, or wait for staged tables on this canvas to expire before retrying.'
+        : 'Omit canvas_id to stage on a new canvas, pass a different live canvas_id with available table slots, or wait for staged tables on this canvas to expire before retrying.';
       throw canvasError(
         'canvas_capacity_exhausted',
-        'Analytical workspace memory or table capacity is exhausted.',
+        'The supplied canvas has reached its staged table limit.',
+        recovery,
+        {
+          heldTables: record.tables.size,
+          maxTables: POWER_LIMITS.tablesPerCanvas,
+          requiredTables,
+        },
       );
+    }
     const { rows: _rows, ...envelope } = dataset;
     const provenance = ProvenanceSchema.parse({
       sourceTool,
@@ -1073,17 +1273,27 @@ export class CanvasService {
       pending: true,
       tables: new Map(),
     };
+    const registrationId = randomUUID();
     record.busy = true;
-    record.tables.set(table, { bytes, columns, provenance, cleanup: true });
-    for (const item of related)
+    record.tables.set(table, {
+      bytes,
+      columns,
+      provenance,
+      cleanup: true,
+      registrationId,
+      role: 'observation',
+    });
+    for (const { item, bytes: summaryBytes } of relatedEntries)
       record.tables.set(item.table, {
-        bytes: Buffer.byteLength(JSON.stringify(item.rows)),
+        bytes: summaryBytes,
         columns: item.columns,
         provenance: ProvenanceSchema.parse(provenance),
         cleanup: true,
+        registrationId,
+        role: 'summary',
       });
     this.records.set(record.id, record);
-    return record;
+    return { kind: 'reserved', record };
   }
 
   private async stage(
@@ -1104,6 +1314,7 @@ export class CanvasService {
       instance = await canvas.acquire(record.pending ? undefined : record.id, ctx, {
         signal: ctx.signal,
       });
+      record.expiresAt = instance.expiresAt;
       if (record.pending) {
         this.records.delete(record.id);
         record.id = instance.canvasId;
@@ -1182,6 +1393,7 @@ export class CanvasService {
       if (finalizing) throw error;
       safeCanvasError(error);
     } finally {
+      if (instance) record.expiresAt = instance.expiresAt;
       record.busy = false;
     }
   }
@@ -1212,12 +1424,16 @@ export class CanvasService {
     if (record.busy)
       throw canvasError('canvas_busy', 'Another operation is active on this canvas.');
     record.busy = true;
+    let instance: CanvasInstance | undefined;
     const operation = (async () => {
       try {
-        return await run(await canvas.acquire(id, ctx, { signal: ctx.signal }), record);
+        instance = await canvas.acquire(id, ctx, { signal: ctx.signal });
+        record.expiresAt = instance.expiresAt;
+        return await run(instance, record);
       } catch (error) {
         safeCanvasError(error, drop);
       } finally {
+        if (instance) record.expiresAt = instance.expiresAt;
         record.busy = false;
       }
     })();

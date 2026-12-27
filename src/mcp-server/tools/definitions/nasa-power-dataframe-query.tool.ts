@@ -29,7 +29,9 @@ export const dataframeQueryTool = tool('nasa_power_dataframe_query', {
     notice: z
       .string()
       .optional()
-      .describe('Effective output row cap when the requested limit is larger'),
+      .describe(
+        'Row-limit cap notice when rowLimit exceeds 1,000 and/or continuation guidance when results are truncated',
+      ),
   },
   errors: [
     {

@@ -10,18 +10,36 @@ const compareCanvasId = optionalBlank(
   CanvasIdSchema.optional(),
   'Live canvas_id from a prior response; under DuckDB, stages even inline-fitting comparisons onto that canvas for SQL joins',
 );
+const compareCompactSplit = z
+  .boolean()
+  .optional()
+  .describe(
+    'When true and an oversized refusal includes a split, return a factored splitPlan (groups, windows, optional skip, and callCount) instead of full calls',
+  );
 
 /** Compare sites without inventing scientific rankings or unit conversions. */
 export const compareLocationsTool = tool('nasa_power_compare_locations', {
   title: 'Compare NASA POWER locations',
   description:
-    'Compare 2–20 labeled coordinates with a shared parameter selection and window; climatology is the default resolution. One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in deferredLocations, ready to send as locations in a second call. Duplicate labels retain separate input-position identities. Returns per-site provenance and valid-only annual/seasonal summaries; operational site failures preserve successes. Optional numeric sort uses observation means, monthly annual records or climatology ANN, with nulls last and stable ties; differing or unknown units cannot sort. Oversized observations and summaries, or any call supplying a live canvas_id under DuckDB, stage completely; summaryDatasets handles and summaryIndex preserve complete ordered summary arrays.',
+    'Compare 2–20 labeled coordinates with a shared parameter selection and window; climatology is the default resolution. One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in deferredLocations, ready to send as locations in a second call. Duplicate labels retain separate input-position identities. Returns per-site provenance and valid-only annual/seasonal summaries; operational site failures preserve successes. Optional numeric sort uses observation means, monthly annual records or climatology ANN, with nulls last and stable ties; differing or unknown units cannot sort. Oversized observations and summaries, or any call supplying a live canvas_id under DuckDB, stage completely; summaryDatasets handles and summaryIndex preserve complete ordered summary arrays. Pass compactSplit: true to receive a compact factored splitPlan instead of repeating sites or selections across split refusals.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.discriminatedUnion('temporalResolution', [
-    CompareRequestSchema.options[0].extend({ canvas_id: compareCanvasId }),
-    CompareRequestSchema.options[1].extend({ canvas_id: compareCanvasId }),
-    CompareRequestSchema.options[2].extend({ canvas_id: compareCanvasId }),
-    CompareRequestSchema.options[3].extend({ canvas_id: compareCanvasId }),
+    CompareRequestSchema.options[0].extend({
+      canvas_id: compareCanvasId,
+      compactSplit: compareCompactSplit,
+    }),
+    CompareRequestSchema.options[1].extend({
+      canvas_id: compareCanvasId,
+      compactSplit: compareCompactSplit,
+    }),
+    CompareRequestSchema.options[2].extend({
+      canvas_id: compareCanvasId,
+      compactSplit: compareCompactSplit,
+    }),
+    CompareRequestSchema.options[3].extend({
+      canvas_id: compareCanvasId,
+      compactSplit: compareCompactSplit,
+    }),
   ]),
   output: ComparisonOutputSchema,
   enrichment: {
@@ -29,7 +47,7 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       .string()
       .optional()
       .describe(
-        'Non-fatal guidance, such as deferred input locations, parameter aliasing (PRECTOT to PRECTOTCORR), UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
+        'Non-fatal guidance, such as deferred input locations, parameter aliasing (PRECTOT to PRECTOTCORR), partial climatology coverage when a parameter starts after startYear, UTC-only parameters requested under LST, all-null parameters, interim data sources (GEOSIT/FLASHFLUX), or why an inline result was not staged on a supplied canvas_id',
       ),
   },
   errors: [
@@ -53,7 +71,7 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'NASA rejects the scientific request or reference lookup',
       recovery:
-        'Inspect the returned NASA messages, then use nasa_power_list_reference topic coverage or nasa_power_search_parameters to revise the request.',
+        'Inspect the returned NASA messages (hourly JSON requests cover roughly 300,000 values of parameters × hours per call), then use nasa_power_list_reference topic coverage or nasa_power_search_parameters to revise the request.',
       thrownBy: 'service',
     },
     {
@@ -78,7 +96,7 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'Oversized observations or summaries require an enabled workspace',
       recovery:
-        'Re-send the request as the calls listed in the error, each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
+        'Re-send the request as the calls or splitPlan listed in the error (pass compactSplit: true for a factored splitPlan), each sized to fit inline, or use the npm or Docker distribution with CANVAS_PROVIDER_TYPE=duckdb.',
       thrownBy: 'service',
     },
     {
@@ -103,7 +121,7 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       code: JsonRpcErrorCode.RateLimited,
       when: 'Canvas count, table or retained staging capacity is exhausted',
       recovery:
-        'Reuse a canvas_id already returned to you, or wait for staged tables to expire before retrying.',
+        'Inspect the error details to follow any listed split calls or splitPlan (pass compactSplit: true for a factored splitPlan), omit canvas_id or use another live canvas when a table cap is reached, narrow the request when retained memory is full, or wait for staged tables to expire before retrying.',
       thrownBy: 'service',
       retryable: true,
     },
@@ -144,13 +162,13 @@ export const compareLocationsTool = tool('nasa_power_compare_locations', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The complete merged dataset exceeds workload bounds',
       recovery:
-        'Narrow the date window, region, selected parameters, or location count and retry the producing tool.',
+        'Narrow the date window, select fewer parameters, or compare fewer locations per call based on the reported limit and measured size, then retry nasa_power_compare_locations.',
       thrownBy: 'service',
     },
   ],
   handler(input, ctx) {
-    const { canvas_id, ...request } = input;
-    return presentComparison(request, canvas_id, ctx);
+    const { canvas_id, compactSplit, ...request } = input;
+    return presentComparison(request, canvas_id, ctx, compactSplit);
   },
   format: formatFaithfully,
 });

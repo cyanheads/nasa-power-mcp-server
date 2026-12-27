@@ -62,4 +62,49 @@ describe('analytical rendering', () => {
     expect(emptyProps).toContain('[{}]');
     expect(emptyProps).not.toContain('undefined');
   });
+
+  it('characterizes byte-identical table vs record fallback across key orders, shapes, and null-prototype objects', () => {
+    const nullProtoA = Object.assign(Object.create(null) as Record<string, unknown>, {
+      a: 1,
+      b: undefined,
+      c: 'x',
+    });
+    const nullProtoB = Object.assign(Object.create(null) as Record<string, unknown>, {
+      a: 2,
+      c: 'y',
+    });
+    expect(formatFaithfully({ rows: [nullProtoA, nullProtoB] })[0]!.text).toBe(
+      '{\n` rows `: Records with ordered columns [` a `, ` c `]\n\n[\n[1, ` x `],\n[2, ` y `]\n]\n}',
+    );
+
+    const reordered = formatFaithfully({
+      rows: [
+        { a: 1, b: 2 },
+        { b: 2, a: 1 },
+      ],
+    })[0]!.text;
+    expect(reordered).toBe(
+      '{\n` rows `: [{\n` a `: 1\n\n` b `: 2\n}, {\n` b `: 2\n\n` a `: 1\n}]\n}',
+    );
+
+    const extraKey = formatFaithfully({
+      rows: [
+        { a: 1, b: 2 },
+        { a: 1, b: 2, c: 3 },
+      ],
+    })[0]!.text;
+    expect(extraKey).toBe(
+      '{\n` rows `: [{\n` a `: 1\n\n` b `: 2\n}, {\n` a `: 1\n\n` b `: 2\n\n` c `: 3\n}]\n}',
+    );
+
+    const missingKey = formatFaithfully({
+      rows: [{ a: 1, b: 2 }, { a: 1 }],
+    })[0]!.text;
+    expect(missingKey).toBe('{\n` rows `: [{\n` a `: 1\n\n` b `: 2\n}, {\n` a `: 1\n}]\n}');
+
+    const mixedTypes = formatFaithfully({
+      rows: [{ a: 1 }, null, [1], 'str'],
+    })[0]!.text;
+    expect(mixedTypes).toBe('{\n` rows `: [{\n` a `: 1\n}, null, [1], ` str `]\n}');
+  });
 });

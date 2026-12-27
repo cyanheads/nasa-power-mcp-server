@@ -26,19 +26,23 @@ export function formatFaithfully(value: object) {
     if (Array.isArray(item)) {
       const first = item[0];
       if (first !== null && typeof first === 'object' && !Array.isArray(first)) {
-        const definedKeys = (row: object) =>
-          Object.keys(row).filter((key) => (row as Record<string, unknown>)[key] !== undefined);
-        const columns = definedKeys(first);
-        if (
-          columns.length > 0 &&
-          item.every(
-            (row) =>
-              row !== null &&
-              typeof row === 'object' &&
-              !Array.isArray(row) &&
-              JSON.stringify(definedKeys(row)) === JSON.stringify(columns),
-          )
-        ) {
+        const columns: string[] = [];
+        const firstRecord = first as Record<string, unknown>;
+        for (const key in firstRecord) {
+          if (Object.hasOwn(firstRecord, key) && firstRecord[key] !== undefined) columns.push(key);
+        }
+        const sameColumns = (row: unknown): boolean => {
+          if (row === null || typeof row !== 'object' || Array.isArray(row)) return false;
+          const record = row as Record<string, unknown>;
+          let index = 0;
+          for (const key in record) {
+            if (!Object.hasOwn(record, key) || record[key] === undefined) continue;
+            if (index >= columns.length || columns[index] !== key) return false;
+            index++;
+          }
+          return index === columns.length;
+        };
+        if (columns.length > 0 && item.every((row, index) => index === 0 || sameColumns(row))) {
           return `Records with ordered columns ${render(columns)}\n\n[\n${item
             .map(
               (row) =>
