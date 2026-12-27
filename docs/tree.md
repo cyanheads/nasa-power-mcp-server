@@ -1,6 +1,6 @@
 # nasa-power-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 16:28:31
+Generated on: 2026-12-27 19:35:25
 
 ```text
 nasa-power-mcp-server/
@@ -137,7 +137,6 @@ nasa-power-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -192,6 +191,8 @@ nasa-power-mcp-server/
 │   │   └── startup.test.ts
 │   ├── fixtures/
 │   │   ├── climate-zones.json
+│   │   ├── climatology-partial-coverage-1991-2020.json
+│   │   ├── climatology-tilted-1991-2020.json
 │   │   ├── comparison-full.json
 │   │   ├── design-conditions-configuration.json
 │   │   ├── design-conditions-dubai.json
@@ -199,6 +200,7 @@ nasa-power-mcp-server/
 │   │   ├── design-conditions-seattle-2020-2024.json
 │   │   ├── design-conditions-span-rejected.json
 │   │   ├── design-conditions-sparse.json
+│   │   ├── dictionary-ag-daily.json
 │   │   ├── hour-extremes-regional.json
 │   │   ├── hour-group-monthly.json
 │   │   ├── hour-tracker-climatology.json
@@ -206,8 +208,12 @@ nasa-power-mcp-server/
 │   │   ├── hour-wide-monthly.json
 │   │   ├── region-annual-summaries.json
 │   │   ├── region-annual.json
+│   │   ├── tempo-paris-all-null.json
 │   │   ├── tilted-groups.json
-│   │   └── tilted-wide.json
+│   │   ├── tilted-wide.json
+│   │   ├── upstream-408-processing-timeout.json
+│   │   ├── upstream-422-hourly-extent.json
+│   │   └── upstream-422-region-366days.json
 │   ├── fuzz/
 │   ├── integration/
 │   ├── mcp-server/
