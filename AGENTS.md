@@ -52,7 +52,7 @@ Read the real contracts before extending them:
 - `src/services/power/power-service.ts` owns fixed-origin requests, bounded pacing, cache and deadlines.
 - `src/services/canvas/canvas-service.ts` owns explicit-token admission, provenance, staging and cleanup.
 
-Tool files live in `src/mcp-server/tools/definitions/`. Ten tools are registered; nine are enabled by default. `NASA_POWER_DATAFRAME_DROP_ENABLED=true` exposes explicit table removal. No resources or prompts are registered. `createApp({ skills: 'skills' })` serves the published `skills/nasa-power-guide/SKILL.md` as `skill://nasa-power-guide/SKILL.md`; when a tool's gates, units or identifiers change, update that skill and re-verify its claims against live behavior.
+Tool files live in `src/mcp-server/tools/definitions/`. Eleven tools are registered. Ten are enabled by default. `NASA_POWER_DATAFRAME_DROP_ENABLED=true` exposes explicit table removal. No resources or prompts are registered. `createApp({ skills: 'skills' })` serves the published `skills/nasa-power-guide/SKILL.md` as `skill://nasa-power-guide/SKILL.md`; when a tool's gates, units or identifiers change, update that skill and re-verify its claims against live behavior.
 
 ### Configuration and distribution
 
@@ -79,7 +79,7 @@ Handlers receive a unified `ctx` object. Key properties:
 | Property | Description |
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
-| `ctx.enrich` | Success-path agent context — the four producing tools, `nasa_power_search_parameters`, and `nasa_power_dataframe_query` call `.notice()` for caps, excluded/aliased codes, UTC-only codes, all-null parameters, interim sources, deferred locations, and inline-staging fallbacks. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). |
+| `ctx.enrich` | Success-path agent context — the four producing tools, `nasa_power_get_design_conditions`, `nasa_power_search_parameters`, and `nasa_power_dataframe_query` call `.notice()` for caps, excluded/aliased codes, UTC-only codes, all-null parameters, interim sources, missing or distinct Zones data, deferred locations, and inline-staging fallbacks. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). |
 | `ctx.signal` | `AbortSignal` for cancellation. Producing tools replace it with the call budget's signal, so the 55-second source deadline also aborts staging. |
 | `ctx.tenantId` | Tenant ID from JWT; `'default'` for stdio or HTTP with auth off. Canvas records are owned per tenant, and a token presented by another tenant is `canvas_not_found`. |
 
@@ -141,7 +141,7 @@ src/
     power/                  # Source client, types, normalization and summaries
     canvas/                 # Explicit-token staging, SQL and lifecycle
   mcp-server/tools/definitions/
-                            # Ten tools and shared scientific contracts
+                            # Eleven tools and shared scientific contracts
 tests/                      # Offline and native integration tests
 scripts/                    # Build, validation and packaging
 ```

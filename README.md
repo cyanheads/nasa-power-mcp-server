@@ -1,7 +1,7 @@
 <div align="center">
   <h1>@cyanheads/nasa-power-mcp-server</h1>
   <p><b>Query NASA POWER solar, wind, building, and agroclimatology data via MCP. STDIO or Streamable HTTP.</b>
-  <div>10 Tools</div>
+  <div>11 Tools</div>
   </p>
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-[NASA POWER](https://power.larc.nasa.gov/) historical solar and meteorological observations for renewable energy, sustainable buildings and agroclimatology. Retrieve point time series, climatology and design conditions, inspect native-grid regions, and compare labeled locations with source units and provenance. No NASA account or API key is required.
+[NASA POWER](https://power.larc.nasa.gov/) historical solar and meteorological observations for renewable energy, sustainable buildings and agroclimatology. Retrieve point time series, climatology and design conditions, compare POWER estimates with ground stations, inspect native-grid regions, and compare labeled locations with source units and provenance. No NASA account or API key is required.
 
 ### Tools
 
@@ -37,7 +37,8 @@
 |:---|:---|
 | `nasa_power_get_timeseries` | Hourly, daily or monthly observations at one point |
 | `nasa_power_get_climatology` | Monthly and annual point climatology, including tilted solar profiles |
-| `nasa_power_get_design_conditions` | ASHRAE-style heating, cooling and extreme design conditions at one point |
+| `nasa_power_get_design_conditions` | ASHRAE-style heating, cooling and extreme design conditions and climate zone at one point |
+| `nasa_power_get_station_validation` | Daily agreement between POWER and a ground station selected by NASA |
 | `nasa_power_get_region` | One parameter across a bounded native-grid region |
 | `nasa_power_compare_locations` | Shared observations and seasonal summaries for 2–20 labeled points |
 | `nasa_power_search_parameters` | Search the complete community/resolution parameter dictionary |
@@ -46,7 +47,7 @@
 | `nasa_power_dataframe_query` | Run bounded read-only SQL against an explicit canvas token |
 | `nasa_power_dataframe_drop` | Opt-in removal of one named staged table |
 
-Nine tools are enabled by default; `NASA_POWER_DATAFRAME_DROP_ENABLED=true` enables the tenth.
+Ten tools are enabled by default. `NASA_POWER_DATAFRAME_DROP_ENABLED=true` enables the eleventh.
 
 ### Skills
 
@@ -71,7 +72,9 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 
 ### `nasa_power_get_climatology` <sub>tool</sub>
 
-- Point coordinates with the same selection and corrections; optional `startYear` and `endYear` together, covering at least two calendar years, otherwise the source product range. Climate-zone codes (`T_ZONES`, `TM_ZONES`, `H_ZONES`) and return-period extremes (`CD_{DB,WB}_EXTREME_{MAX,MIN}_{05,10,20,50}`) require the precomputed default period — custom years fail with `unsupported_parameter` before data fetch (omit `startYear`/`endYear`, or use `nasa_power_get_design_conditions` for custom-year return periods). No `temporalResolution` input.
+- Point coordinates with the same selection and corrections. Supply `startYear` and `endYear` together for at least two calendar years, or omit both for the precomputed period. No `temporalResolution` input.
+- Custom `T_ZONES` and `TM_ZONES` come from the [Zones API](https://power.larc.nasa.gov/docs/services/api/application/zones/) as `ANN` values with null months. Check `metadata.zonesEndpointUrl` before comparing years. The precomputed climatology can classify a site differently, even over the same period. This also applies to `nasa_power_compare_locations`.
+- `H_ZONES` and return-period extremes (`CD_{DB,WB}_EXTREME_{MAX,MIN}_{05,10,20,50}`) require the default period. For custom years, use `T2M_MIN_AVG` annual extreme minima for hardiness context or `nasa_power_get_design_conditions` for return periods.
 - Small profiles remain inline unless a live `canvas_id` is supplied under DuckDB, in which case they stage onto that canvas too (a stale or unknown token fails pre-fetch with `canvas_not_found`); larger profiles return a bounded preview and complete `dataset` handle, and oversized summaries stage as `summaryDataset` with an exact `summaryCount`, as in `nasa_power_get_timeseries`. Without DuckDB (`canvas_required`), or when canvas-count capacity is exhausted (`canvas_capacity_exhausted`), an oversized refusal returns `rowCount`, `inlineRows` and inline-sized `calls` (parameter groups for a wide selection), or a factored `splitPlan` (`callCount`, `groups`, `windows`, optional `skip`) when `compactSplit: true` is passed on any producing tool.
 - Group codes list only their actually returned members in `expansions`, on every data tool: `SI_EF_TILTED_SURFACE` and the distinct `SI_TILTED_AVG`, `SI_TILTED_MIN`, `SI_TILTED_MAX` groups (numeric angles and N/S orientation text included), the `SI_TRACKER_AVG`, `SI_TRACKER_MIN`, `SI_TRACKER_MAX` groups, hour-of-day `*_HR` groups (members `*_00` … `*_23`, monthly and climatology) and `*_HR_MAX` / `*_HR_MIN` groups (members `*_00_MAX` … `*_23_MAX`, climatology). A group is omitted only when none of its members return.
 
@@ -82,7 +85,17 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 - `latitude` / `longitude`; optional `startYear` and `endYear` together, or omit both for POWER's full configured coverage (2001 onward). Years must fall within the Climate Indicators configuration and span at least its minimum period, or the call fails with `invalid_window` stating the range in force, without a data request. There is no `units` input: values are metric.
 - Returns `request` (the years sent), `metadata` (endpoint, access time, `api`, `sources`, the period NASA computed, returned coordinates and elevation, timezone offset, standard pressure and reported units), `indicators` (scalar values) and `monthly` (twelve values, January first). Each entry carries its POWER `code`, report `section`, `label` and `units`; keys the server does not catalogue come last with those fields null. Fill values, empty-string indicators and absent months are null.
 - `CD_T2M_AVG` is the monthly mean of daily (max + min) / 2, so it is not interchangeable with the `T2M` climatology. `CD_RADIATION_AVG` and `CD_RADIATION_STD` are in kW-hr/m^2/day although POWER labels them W m-2.
+- `climateZone` gives the ASHRAE label, thermal zone, moisture subtype and raw code for the same years. If the separate Zones lookup fails or takes too long, the design values remain available with a null zone and an explanatory notice.
 - No `canvas_id`: the result is small enough to return inline.
+
+---
+
+### `nasa_power_get_station_validation` <sub>tool</sub>
+
+- Send `latitude`, `longitude`, one daily `parameter`, `startDate` and `endDate`. [NASA PRUVE](https://power.larc.nasa.gov/api/pages/?urls.primaryName=PRUVE) compares a ground station with the POWER cell at that station. Check `distanceKm` before using the figures for your site. A Phoenix solar request can select Desert Rock, Nevada, over 500 km away.
+- NOAA covers `T2M`, `T2MDEW` and `WS10M_MAX`. BSRN covers `ALLSKY_SFC_SW_DWN`, `ALLSKY_SFC_SW_DNI`, `ALLSKY_SFC_SW_DIFF` and `ALLSKY_SFC_LW_DWN`. AERONET covers `AOD_55`, `AOD_84` and `PW`. The usable window is the overlap of the POWER and station network records. `stationDataEnd` describes the network. An individual station may have gaps.
+- Read `statisticalPairs` alongside the means, bias (POWER minus station), RMSE, `meanAbsoluteDeviation`, r² and Pearson correlation. `pairedDays` and `droppedDays` come from the separate quality report. Correlation can be null for short series.
+- `powerCell.elevation` is the terrain height POWER uses there. PRUVE does not publish the station's own height, and in mountains a difference of several hundred meters can account for most of a temperature bias.
 
 ---
 
@@ -99,9 +112,9 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 
 - 2–20 `locations`, each with coordinates and a `label` of 1–120 characters, sharing one selection, corrections and window. `temporalResolution` defaults to `climatology`; `hourly`, `daily` and `monthly` also work.
 - One call compares the first 10 locations (the first 9 when 11 arrive) and returns the rest in `deferredLocations`, exactly as sent; the field appears only when locations were deferred. Send them as `locations` with every other argument unchanged, and the returned `canvas_id` to keep both calls' tables together. Sites renumber from `location_1` in each call, so match them across calls by `label`.
-- Returns successful `locations` with per-site provenance, location-tagged `rows`, annual and calendar-season `summaries`, and `failed` entries with `partial: true` when some sites fail; all-site failure returns `all_locations_failed`. `failed` and the `request` echo cover the compared sites only.
+- Returns successful `locations` with per-site provenance, location-tagged `rows`, annual and calendar-season `summaries`, and `failed` entries with `partial: true` when some sites fail; all-site failure returns `all_locations_failed`. Sites the call deadline cuts off appear in `failed` with reason `call_deadline`. Repeat the same call within 10 minutes to fetch only those. `failed` and the `request` echo cover the compared sites only.
 - `possibleSharedGridCell` is a list of `{ parameters, locations }` groups: sites whose series match exactly, nulls included, for every listed parameter, so they likely read one grid cell. Grouping is per parameter because solar and meteorology use different grids; a parameter with fewer than two distinct valid values is not checked. Groups cover one call's sites.
-- Optional `sort` (`parameter`, `direction` `asc` / `desc`) orders by a selected numeric parameter with known identical units. Optional `canvas_id` stages even inline-fitting comparisons onto that live canvas under DuckDB (an unknown or expired token fails pre-fetch with `canvas_not_found`). When an oversized comparison must split for inline execution (`canvas_required` or canvas-count `canvas_capacity_exhausted`), splits try window and site groups first and fall back to parameter groups (and combined site × parameter groups), keeping `sort.parameter` pinned and expansion aliases indivisible; pass `compactSplit: true` for a factored `splitPlan`.
+- Optional `sort` (`parameter`, `direction` `asc` / `desc`) orders by a selected numeric parameter with known identical units. For a group, name a numeric member such as `SI_TILTED_AVG_OPTIMAL` from `SI_EF_TILTED_SURFACE`. The first successful site determines eligible members. Optional `canvas_id` stages even inline-fitting comparisons onto that live canvas under DuckDB (an unknown or expired token fails pre-fetch with `canvas_not_found`). When an oversized comparison must split for inline execution (`canvas_required` or canvas-count `canvas_capacity_exhausted`), splits try window and site groups first and fall back to parameter groups (and combined site × parameter groups), keeping the sort code or its supplying group pinned and expansion aliases indivisible; pass `compactSplit: true` for a factored `splitPlan`.
 - When summaries exceed the response budget, `summaryDatasets.buckets` and `summaryDatasets.locations` point to complete SQL tables; inline summaries become whole-record previews and each location includes `summaryCount`. Query in `summaryIndex` order; the location-summary table includes `locationId`. SQL `units: null` represents an omitted source unit, not a known unit.
 
 ---
@@ -109,7 +122,8 @@ The skill ships in `skills/nasa-power-guide/SKILL.md`. Plugin hosts load it from
 ### `nasa_power_search_parameters` <sub>tool</sub>
 
 - `community` (default `RE`), `temporalResolution` (default `daily`), optional `filter` (up to 256 characters), `offset` and positive integer `limit` (default 20, effective cap 100 with a notice when capped).
-- Every `filter` token must match a code, name or definition across the complete dictionary before sorted pagination, ignoring case, accents and punctuation (preserving underscores and decimal numbers); common everyday terms (`rain`, `rainfall`, `snowfall`, `dewpoint`, `cloud cover`, `DHI`, `solar radiation`, `insolation`) also resolve to their NASA parameter codes when any remaining tokens match, with a `notice` (noting that `PRECTOTCORR` measures total precipitation and can include snow). A blank filter browses the dictionary; `entries`, `total`, `hasMore` and `truncated` describe the page.
+- Every `filter` token must match a code, name or definition across the complete dictionary before sorted pagination, ignoring case, accents and punctuation (preserving underscores and decimal numbers); common everyday terms (`rain`, `rainfall`, `snowfall`, `dewpoint`, `cloud cover`, `DHI`, `solar radiation`, `insolation`, `soil moisture`, `high temperature`, `highest temperature`, `low temperature`, `lowest temperature`, `clouds`, `cloudiness`, `irradiation`, `sunlight`) also resolve to their NASA parameter codes when any remaining tokens match, with a `notice` (noting that `PRECTOTCORR` measures total precipitation and can include snow). A blank filter browses the dictionary; `entries`, `total`, `hasMore` and `truncated` describe the page.
+- For `soil moisture`, `GWETTOP`, `GWETROOT` and `GWETPROF` measure wetness from 0 (dry) to 1 (saturated). Use depth qualifiers to choose a layer. When a search has no matches, the notice lists matching resolutions in the same community and their counts, or reports which dictionaries could be checked.
 - Codes NASA lists but does not serve at the selected resolution, plus `PRECTOT` at hourly and daily (answered as `PRECTOTCORR`), are left out before counting and paging; a `notice` names any the filter matched, with the resolution or replacement code to request instead. Returned IMERG or TEMPO entries also carry a `notice` stating they require `timeStandard: "UTC"`.
 
 ---
@@ -147,10 +161,11 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 POWER-specific:
 
-- Historical gridded observations, rather than site measurements or forecasts. Meteorological coverage starts in 1981, solar in 1984 and hourly in 2001; source configuration and publication latency further constrain availability.
-- One active upstream request, starts at least two seconds apart, bounded retries and a 55-second overall call deadline. NASA publishes no numeric request allowance. References cache for 24 hours and observations for 10 minutes.
+- POWER supplies historical gridded estimates. Meteorological coverage starts in 1981, solar in 1984 and hourly in 2001. Publication latency varies. The station tool reports comparisons with ground observations.
+- One active upstream request, starts at least two seconds apart, bounded retries and a 55-second overall call deadline. NASA publishes no numeric request allowance. References cache for 24 hours and observations for 10 minutes. The dashboard availability feed caches for one hour, and a failed lookup is retried after five minutes.
 - Source fill values become `null`; zero remains a measurement. Monthly annual keys and climatology `ANN` remain distinct from monthly observations. LST labels have no UTC offset.
-- `T_ZONES`, `TM_ZONES` and `H_ZONES` (and any parameter with `units: "zones"`) retain numeric climate-zone codes with `valueKind: categorical`, including in SQL column metadata. They have no arithmetic summaries or comparison sort metrics; explicit numeric sorting by any of them is rejected.
+- A source notice can date provisional GEOSIT coverage for hourly and daily series and FLASHFLUX coverage for daily LST series. These dates describe source availability. Check each series for gaps. When recent daily UTC solar values end in nulls, retry the affected codes under LST separately from UTC-only parameters.
+- `T_ZONES`, `TM_ZONES` and `H_ZONES` (and any parameter with `units: "zones"`) retain numeric climate-zone codes with `valueKind: categorical`, including in SQL column metadata. They have no arithmetic summaries or comparison sort metrics; explicit numeric sorting by any of them is rejected. Read `parameters[].encoding`, the search entry or `nasa_power_list_reference` topic `missing_data` to decode them. For example, `H_ZONES` 9 is USDA 5b and `TM_ZONES` 51 is ASHRAE 5A.
 
 Agent-friendly output:
 
@@ -259,11 +274,11 @@ The image defaults to HTTP on port 3010 in stateless session mode and logs to `/
 
 | Path | Purpose |
 |:---|:---|
-| `src/index.ts` | Ten tool registrations, the published skill tree, bounded canvas setup and service shutdown |
+| `src/index.ts` | Eleven tool registrations, the published skill tree, bounded canvas setup and service shutdown |
 | `skills` | The `nasa-power-guide` agent skill, published to plugin hosts and served over MCP |
 | `src/config` | Workload limits and server-specific environment parsing |
 | `src/mcp-server/tools/definitions` | Tool contracts and comparison orchestration |
-| `src/services/power` | Paced NASA client, normalization, presets, design-condition labels and scientific summaries |
+| `src/services/power` | Paced NASA client, normalization, presets, design conditions, climate zones, station comparisons and scientific summaries |
 | `src/services/canvas` | Explicit-token staging, SQL, provenance and admission limits |
 | `scripts` | Build, validation, packaging and release tooling |
 | `tests` | Offline contracts and native integration tests |

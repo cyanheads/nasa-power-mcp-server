@@ -1,6 +1,6 @@
 # nasa-power-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 20:37:49
+Generated on: 2026-12-29 14:32:02
 
 ```text
 nasa-power-mcp-server/
@@ -161,6 +161,7 @@ nasa-power-mcp-server/
 │   │           ├── nasa-power-get-climatology.tool.ts
 │   │           ├── nasa-power-get-design-conditions.tool.ts
 │   │           ├── nasa-power-get-region.tool.ts
+│   │           ├── nasa-power-get-station-validation.tool.ts
 │   │           ├── nasa-power-get-timeseries.tool.ts
 │   │           ├── nasa-power-list-reference.tool.ts
 │   │           ├── nasa-power-search-parameters.tool.ts
@@ -178,13 +179,16 @@ nasa-power-mcp-server/
 │   │       ├── design-conditions.ts
 │   │       ├── errors.ts
 │   │       ├── index.ts
+│   │       ├── interim-availability.ts
 │   │       ├── normalize.ts
 │   │       ├── notices.ts
 │   │       ├── power-service.ts
 │   │       ├── presets.ts
+│   │       ├── station-validation.ts
 │   │       ├── summarize.ts
 │   │       ├── types.ts
-│   │       └── unserved-parameters.ts
+│   │       ├── unserved-parameters.ts
+│   │       └── zones.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -221,16 +225,20 @@ nasa-power-mcp-server/
 │   │   └── tools/
 │   │       ├── nasa-power-canvas-staging.test.ts
 │   │       ├── nasa-power-climatology-native.test.ts
+│   │       ├── nasa-power-coverage.test.ts
 │   │       ├── nasa-power-dataframe-gating.test.ts
 │   │       ├── nasa-power-dataframe.test.ts
 │   │       ├── nasa-power-geographic-native.test.ts
 │   │       ├── nasa-power-geographic.test.ts
 │   │       ├── nasa-power-get-design-conditions.test.ts
+│   │       ├── nasa-power-get-station-validation.test.ts
 │   │       ├── nasa-power-point-discovery.test.ts
 │   │       ├── nasa-power-reference-config.test.ts
 │   │       ├── nasa-power-reference-size-recovery.test.ts
 │   │       ├── nasa-power-regional-summaries.test.ts
-│   │       └── nasa-power-search-normalization-timing.test.ts
+│   │       ├── nasa-power-search-normalization-timing.test.ts
+│   │       ├── nasa-power-zone-reference.test.ts
+│   │       └── nasa-power-zones.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
