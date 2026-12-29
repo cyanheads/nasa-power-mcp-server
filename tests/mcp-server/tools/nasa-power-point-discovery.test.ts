@@ -1041,12 +1041,237 @@ describe('point tool consumption contracts', () => {
     expect(text(result)).toContain('No parameters matched');
   });
 
+  describe('resolution suggestions (#76)', () => {
+    it.each([
+      { filter: '  ' },
+      { filter: '---' },
+      { filter: 'T2M', offset: 500 },
+      { filter: 'T2M', limit: 101 },
+    ])('only loads the primary dictionary for %j', async (args) => {
+      const result = await settle(runToolContract(searchParametersTool, args));
+      expect(result.isError).not.toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+    it('reports full served counts for the same community and reuses cached dictionaries', async () => {
+      const starts: number[] = [];
+      const hit = { name: 'Tilted' };
+      const dictionaries = new Map([
+        ['daily', {}],
+        ['hourly', { PRECTOT: hit, NO2: hit }],
+        ['monthly', { GDD10: hit }],
+        ['climatology', { A: hit, B: hit, C: hit }],
+      ]);
+      for (let i = 0; i < 4; i++) {
+        fetcher.mockImplementationOnce(async (url) => {
+          starts.push(Date.now());
+          const params = new URL(String(url)).searchParams;
+          expect(params.get('community')).toBe('SB');
+          return Response.json(dictionaries.get(params.get('temporal')!));
+        });
+      }
+      for (const filter of ['tilted', 'TÍLTED!']) {
+        const result = await settle(
+          runToolContract(searchParametersTool, { community: 'SB', filter, limit: 1, offset: 9 }),
+        );
+        expect(result.structuredContent).toMatchObject({
+          total: 0,
+          entries: [],
+          notice: expect.stringMatching(/No parameters matched.*hourly \(1\).*climatology \(3\)/),
+        });
+        expect(text(result)).toContain('climatology (3)');
+        expect(text(result)).not.toContain('monthly');
+      }
+      expect(starts.map((ms) => ms - starts[0]!)).toEqual([0, 2000, 4000, 6000]);
+    });
+    it('keeps alternate alias hits and reports partial coverage after a rejected dictionary', async () => {
+      fetcher
+        .mockResolvedValueOnce(Response.json({}))
+        .mockResolvedValueOnce(Response.json({}, { status: 422 }))
+        .mockResolvedValueOnce(Response.json({ T2M_MIN: {}, T2M_MIN_AVG: {} }))
+        .mockResolvedValueOnce(Response.json({}));
+      const result = await settle(
+        runToolContract(searchParametersTool, { filter: 'low temperature', limit: 150 }),
+      );
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toContain('effective entry limit is 100');
+      expect(notice).toContain('monthly (2)');
+      expect(notice).toContain('Checked daily, monthly, climatology');
+      expect(text(result)).toContain(notice);
+    });
+    it('bounds alternate retries by the shared six attempts and preserves the primary page', async () => {
+      fetcher.mockResolvedValueOnce(Response.json({}));
+      for (let attempt = 0; attempt < 5; attempt++)
+        fetcher.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+      const pending = runToolContract(searchParametersTool, { filter: 'NO2' });
+      await vi.advanceTimersByTimeAsync(POWER_LIMITS.deadlineMs);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        entries: [],
+        total: 0,
+        notice: expect.stringContaining('Checked daily.'),
+      });
+      expect(text(result)).toContain('Checked daily.');
+      expect(fetcher).toHaveBeenCalledTimes(6);
+    });
+    it('says to drop a word that repeats the selected resolution instead of pointing elsewhere', async () => {
+      fetcher.mockResolvedValueOnce(
+        Response.json({ WS10M: { name: 'Wind Speed at 10 Meters' }, PS: { name: 'Pressure' } }),
+      );
+      const result = await settle(
+        runToolContract(searchParametersTool, {
+          temporalResolution: 'hourly',
+          filter: 'Hourly wind speed',
+        }),
+      );
+      expect(result.structuredContent).toMatchObject({
+        total: 0,
+        entries: [],
+        notice: expect.stringMatching(/No parameters matched.*Remove "hourly".*match 1 code there/),
+      });
+      expect(text(result)).toContain('match 1 code there');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+    it('answers a known miss promptly when another dictionary never arrives', async () => {
+      fetcher.mockResolvedValueOnce(Response.json({})).mockImplementationOnce(
+        (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          }),
+      );
+      const started = Date.now();
+      let settledMs = Number.POSITIVE_INFINITY;
+      const pending = runToolContract(searchParametersTool, { filter: 'NO2' }).finally(() => {
+        settledMs = Date.now() - started;
+      });
+      await vi.advanceTimersByTimeAsync(POWER_LIMITS.deadlineMs);
+      const result = await pending;
+      expect(settledMs).toBeLessThanOrEqual(15_000);
+      expect(result.structuredContent).toMatchObject({
+        total: 0,
+        notice: expect.stringMatching(/No parameters matched.*Checked daily\./),
+      });
+    });
+    it('stops at a rate limit without discarding earlier matches', async () => {
+      fetcher
+        .mockResolvedValueOnce(Response.json({}))
+        .mockResolvedValueOnce(Response.json({ NO2_QA: {} }))
+        .mockResolvedValueOnce(Response.json({}, { status: 429 }));
+      const result = await settle(runToolContract(searchParametersTool, { filter: 'NO2' }));
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringMatching(/hourly \(1\).*Checked daily, hourly/),
+      });
+      expect(text(result)).toContain('hourly (1)');
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    });
+    it('preserves a primary rejection without alternate requests', async () => {
+      fetcher.mockResolvedValueOnce(Response.json({}, { status: 422 }));
+      failure(
+        await settle(runToolContract(searchParametersTool, { filter: 'NO2' })),
+        'upstream_rejected',
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+    it('propagates caller cancellation during a secondary lookup', async () => {
+      const controller = new AbortController();
+      fetcher.mockResolvedValueOnce(Response.json({})).mockImplementationOnce(async () => {
+        controller.abort(new DOMException('cancel discovery', 'AbortError'));
+        return Response.json({});
+      });
+      const result = await settle(
+        runToolContract(
+          searchParametersTool,
+          { filter: 'NO2' },
+          { context: { signal: controller.signal } },
+        ),
+      );
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('search_parameters everyday-term aliases (#61)', () => {
     beforeEach(async () => {
       entries = JSON.parse(
         await readFile(new URL('../../fixtures/dictionary-ag-daily.json', import.meta.url), 'utf8'),
       );
     });
+
+    it.each([
+      ['soil moisture', ['GWETPROF', 'GWETROOT', 'GWETTOP']],
+      ['surface soil-moisture', ['GWETTOP']],
+      ['soil moisture 5 cm', ['GWETTOP']],
+      ['soil moisture 1 m', ['GWETROOT']],
+      ['root zone soil moisture', ['GWETROOT']],
+      ['profile soil moisture', ['GWETPROF']],
+      ['soil moisture percentile', []],
+      ['high temperature', ['T2M_MAX']],
+      ['highest temperature', ['T2M_MAX']],
+      ['low temperature', ['T2M_MIN']],
+      ['lowest temperature', ['T2M_MIN']],
+      ['clouds', ['CLOUD_AMT']],
+      ['cloudiness cloud cover', ['CLOUD_AMT']],
+      ['sunlight', ['ALLSKY_SFC_SW_DWN']],
+      ['irradiation insolation', ['ALLSKY_SFC_SW_DWN']],
+      ['clouds od', []],
+      ['direct sunlight', []],
+      ['diffuse irradiation', []],
+      ['sunlight duration', []],
+      ['sunshine', []],
+    ] as const)('respects everyday qualifiers for %s (#75)', async (filter, targets) => {
+      const result = await settle(runToolContract(searchParametersTool, { filter }));
+      const { entries: hits, notice } = result.structuredContent as {
+        entries: { code: string }[];
+        notice?: string;
+      };
+      const candidates = [
+        'GWETPROF',
+        'GWETROOT',
+        'GWETTOP',
+        'T2M_MAX',
+        'T2M_MIN',
+        'CLOUD_AMT',
+        'ALLSKY_SFC_SW_DWN',
+      ];
+      expect(hits.map((entry) => entry.code).filter((code) => candidates.includes(code))).toEqual(
+        targets,
+      );
+      for (const target of targets) {
+        expect(notice).toContain(target);
+        expect(text(result)).toContain(target);
+      }
+      if (filter === 'soil moisture') {
+        expect(hits).toHaveLength(8);
+        expect(notice).toContain('0');
+        expect(notice).toContain('saturated');
+        expect(text(result)).toContain(notice!);
+      }
+    });
+
+    it.each(['monthly', 'climatology'] as const)(
+      'names added extremes and averages even past the last %s page (#75)',
+      async (temporalResolution) => {
+        entries = { T2M_MAX: {}, T2M_MAX_AVG: {}, T2M_MIN: {}, T2M_MIN_AVG: {} };
+        for (const [filter, code] of [
+          ['highest temperature', 'T2M_MAX'],
+          ['low temperature', 'T2M_MIN'],
+        ] as const) {
+          const result = await settle(
+            runToolContract(searchParametersTool, { temporalResolution, filter, offset: 2 }),
+          );
+          expect(result.structuredContent).toMatchObject({
+            total: 2,
+            entries: [],
+            notice: expect.stringContaining(`${code}_AVG`),
+          });
+          expect(text(result)).toContain(`${code}_AVG`);
+        }
+        expect(fetcher).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it('characterization: preserves direct results, totals, and notices on working queries', async () => {
       const checkDirect = async (filter: string, expectedCodes: string[], hasNotice: boolean) => {
@@ -1836,7 +2061,7 @@ describe('point tool consumption contracts', () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
       topic,
-      verifiedOn: '2026-12-25',
+      verifiedOn: '2026-12-29',
       entries: expect.any(Array),
     });
     const data = result.structuredContent as {

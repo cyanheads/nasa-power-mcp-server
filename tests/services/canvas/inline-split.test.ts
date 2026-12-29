@@ -729,6 +729,24 @@ describe('comparisonSplit', () => {
     ]);
   });
 
+  it('pins the group supplying the sort member in every replay (#71)', async () => {
+    const group = 'SI_TRACKER_AVG';
+    const member = 'SI_TRACKER_AVG_DUAL';
+    const data = richComparison(3, ['A', group, 'B'], {
+      expansions: { [group]: [member, 'SI_TRACKER_AVG_VSAT'] },
+      sort: { parameter: member, direction: 'asc' },
+    });
+    const split = await comparisonSplit(data)((output) => {
+      const c = output as { parameters: unknown[] };
+      return c.parameters.length <= 3;
+    });
+    expect(split.calls).toEqual([
+      { selection: { mode: 'parameters', parameters: ['A', group] } },
+      { selection: { mode: 'parameters', parameters: [group, 'B'] } },
+    ]);
+    expect(expandSplitPlan(split.splitPlan!)).toEqual(split.calls);
+  });
+
   it('keeps expanded aliases indivisible, preserves failed/partial sites, and returns calls: [] when an indivisible group cannot fit (#65)', async () => {
     const tilted = richComparison(3, ['SI_EF_TILTED_SURFACE', 'T2M'], {
       expansions: {

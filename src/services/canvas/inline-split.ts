@@ -919,12 +919,18 @@ export function comparisonSplit<T extends ComparisonShape>(dataset: T): AsyncSpl
     const siteOnly = await plan(siteOnlyLayouts, fits, signal);
     if (siteOnly) return siteOnly;
 
-    /** Phase 2: parameter-group splitting (all compared sites first, then combined site × param). */
+    /**
+     * Phase 2: split parameters for all sites first, then combine site and parameter groups.
+     * A returned member may not itself be requestable. Replay its selected parent group.
+     */
+    const metric = request.sort?.parameter;
     const pinned =
-      request.sort &&
-      !isCorrection(request.sort.parameter) &&
-      selected.includes(request.sort.parameter)
-        ? request.sort.parameter
+      metric && !isCorrection(metric)
+        ? selected.includes(metric)
+          ? metric
+          : selected.find((code) =>
+              dataset.locations.every((loc) => loc.expansions?.[code]?.includes(metric)),
+            )
         : undefined;
     const packable = pinned ? selected.filter((code) => code !== pinned) : selected;
     if (packable.length <= 1)

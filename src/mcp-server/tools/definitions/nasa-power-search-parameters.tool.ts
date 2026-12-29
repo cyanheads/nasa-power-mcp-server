@@ -1,19 +1,24 @@
 /** @fileoverview Filter a complete pair-specific POWER dictionary. @module mcp-server/tools/definitions/nasa-power-search-parameters.tool */
-import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { formatFaithfully } from '@/services/canvas/format.js';
 import { composeNotices } from '@/services/canvas/index.js';
 import {
+  type Community,
   CommunitySchema,
   DictionaryEntrySchema,
   getPowerService,
   optionalBlank,
   optionalBlankNumber,
+  type ParameterDictionary,
+  type PowerCallBudget,
   REFERENCE_LIMIT_RECOVERY,
+  type Resolution,
   ResolutionSchema,
   utcOnlySearchNotice,
 } from '@/services/power/index.js';
 import { aliasedParameters, unservedParameters } from '@/services/power/unserved-parameters.js';
+import { ZONE_ENCODINGS } from '@/services/power/zones.js';
 
 /**
  * Normalize filter and dictionary text identically: NFD-strip combining marks, lowercase, delete
@@ -45,6 +50,7 @@ type SearchTermAlias = {
   code: string;
   note?: string;
   excludeRemaining?: ReadonlySet<string>;
+  qualifiers?: ReadonlySet<string>;
 };
 
 /** Matched everyday-term alias and its resolved NASA POWER parameter code. */
@@ -71,35 +77,40 @@ const SW_DWN_EXCLUDE_REMAINING: ReadonlySet<string> = new Set(['diffuse', 'diff'
 
 /** Curated everyday meteorological and solar terms mapped to exact NASA POWER codes. */
 const SEARCH_TERM_ALIASES: readonly SearchTermAlias[] = [
-  { term: 'rain', phrase: ['rain'], code: 'PRECTOTCORR', note: PRECTOTCORR_SNOW_NOTE },
-  { term: 'rainfall', phrase: ['rainfall'], code: 'PRECTOTCORR', note: PRECTOTCORR_SNOW_NOTE },
-  { term: 'snowfall', phrase: ['snowfall'], code: 'PRECSNO' },
-  { term: 'dewpoint', phrase: ['dewpoint'], code: 'T2MDEW' },
-  {
-    term: 'cloud cover',
-    phrase: ['cloud', 'cover'],
+  { term: 'rain', code: 'PRECTOTCORR', note: PRECTOTCORR_SNOW_NOTE },
+  { term: 'rainfall', code: 'PRECTOTCORR', note: PRECTOTCORR_SNOW_NOTE },
+  { term: 'snowfall', code: 'PRECSNO' },
+  { term: 'dewpoint', code: 'T2MDEW' },
+  ...['cloud cover', 'clouds', 'cloudiness'].map((term) => ({
+    term,
     code: 'CLOUD_AMT',
     excludeRemaining: CLOUD_AMT_EXCLUDE_REMAINING,
-  },
-  {
-    term: 'DHI',
-    phrase: ['dhi'],
-    code: 'ALLSKY_SFC_SW_DIFF',
-    excludeRemaining: SW_DIFF_EXCLUDE_REMAINING,
-  },
-  {
-    term: 'solar radiation',
-    phrase: ['solar', 'radiation'],
+  })),
+  { term: 'DHI', code: 'ALLSKY_SFC_SW_DIFF', excludeRemaining: SW_DIFF_EXCLUDE_REMAINING },
+  ...['solar radiation', 'insolation', 'irradiation', 'sunlight'].map((term) => ({
+    term,
     code: 'ALLSKY_SFC_SW_DWN',
     excludeRemaining: SW_DWN_EXCLUDE_REMAINING,
-  },
-  {
-    term: 'insolation',
-    phrase: ['insolation'],
-    code: 'ALLSKY_SFC_SW_DWN',
-    excludeRemaining: SW_DWN_EXCLUDE_REMAINING,
-  },
-];
+  })),
+  ...['high temperature', 'highest temperature'].flatMap((term) => [
+    { term, code: 'T2M_MAX' },
+    { term, code: 'T2M_MAX_AVG' },
+  ]),
+  ...['low temperature', 'lowest temperature'].flatMap((term) => [
+    { term, code: 'T2M_MIN' },
+    { term, code: 'T2M_MIN_AVG' },
+  ]),
+  ...[
+    { code: 'GWETTOP', layer: 'surface top upper 5 cm 5cm' },
+    { code: 'GWETROOT', layer: 'root zone upper 1 m 1m' },
+    { code: 'GWETPROF', layer: 'profile bedrock' },
+  ].map(({ code, layer }) => ({
+    term: 'soil moisture',
+    code,
+    qualifiers: new Set([code.toLowerCase(), 'soil', 'wetness', ...layer.split(' ')]),
+    note: 'GWET codes measure soil wetness from 0 (dry) to 1 (saturated), distinct from volumetric moisture',
+  })),
+].map((alias) => ({ ...alias, phrase: tokenizeSearchText(alias.term) }));
 
 /** Precomputed sibling alias phrases per target code, longest first for greedy non-overlapping consumption. */
 const SIBLING_PHRASES_BY_CODE: ReadonlyMap<string, readonly (readonly string[])[]> = (() => {
@@ -170,7 +181,9 @@ export function matchSearchTermAliases(
     const entry = dictionary[alias.code];
     if (!entry) continue;
     const siblingPhrases = SIBLING_PHRASES_BY_CODE.get(alias.code) ?? [alias.phrase];
-    const text = entrySearchText(alias.code, entry);
+    /** Definitions mention other layers and the 0–1 scale. Only use layer-specific
+     * qualifiers for wetness so e.g. "1 m" cannot match every code on that scale. */
+    const text = alias.qualifiers ?? entrySearchText(alias.code, entry);
     const checked = new Set<string>();
     let allRemainingMatch = true;
     for (let i = 0; i < tokens.length; ) {
@@ -188,7 +201,10 @@ export function matchSearchTermAliases(
       const token = tokens[i];
       i += 1;
       if (token === undefined || checked.has(token)) continue;
-      if (alias.excludeRemaining?.has(token) || !text.includes(token)) {
+      if (
+        alias.excludeRemaining?.has(token) ||
+        !(typeof text === 'string' ? text.includes(token) : text.has(token))
+      ) {
         allRemainingMatch = false;
         break;
       }
@@ -217,15 +233,95 @@ function everydayAliasNotice(hits: readonly SearchTermAliasMatch[]): string | un
   return `Matched everyday terms ${mappings}${notes.length ? ` (${notes.join('; ')})` : ''}.`;
 }
 
+/** Time box for the other resolutions' dictionaries: three paced lookups, never the call deadline. */
+const ALTERNATES_LOOKUP_MS = 12_000;
+
+/** Primary results and suggestions use exactly the same served-code set, before paging. */
+function searchDictionary(
+  dictionary: ParameterDictionary,
+  resolution: Resolution,
+  tokens: readonly string[],
+  isBlankFilter: boolean,
+) {
+  const filtered =
+    !isBlankFilter && tokens.length === 0
+      ? []
+      : Object.entries(dictionary).filter(([code, entry]) => {
+          if (isBlankFilter) return true;
+          const text = entrySearchText(code, entry);
+          return tokens.every((token) => text.includes(token));
+        });
+  const addedAliases: SearchTermAliasMatch[] = [];
+  if (tokens.length > 0) {
+    const matchedCodes = new Set(filtered.map(([code]) => code));
+    for (const hit of matchSearchTermAliases(tokens, dictionary)) {
+      if (matchedCodes.has(hit.code)) continue;
+      const entry = dictionary[hit.code];
+      if (!entry) continue;
+      addedAliases.push(hit);
+      filtered.push([hit.code, entry]);
+    }
+  }
+  filtered.sort(([left], [right]) => left.localeCompare(right));
+  const filteredCodes = filtered.map(([code]) => code);
+  const unserved = unservedParameters(filteredCodes, resolution);
+  const aliased = aliasedParameters(filteredCodes, resolution);
+  const excluded = new Set([...(unserved?.parameters ?? []), ...(aliased?.parameters ?? [])]);
+  const matches = excluded.size ? filtered.filter(([code]) => !excluded.has(code)) : filtered;
+  const servedAliases = excluded.size
+    ? addedAliases.filter((hit) => !excluded.has(hit.code))
+    : addedAliases;
+  return { matches, unserved, aliased, servedAliases };
+}
+
+async function resolutionNotice(
+  community: Community,
+  resolution: Resolution,
+  tokens: readonly string[],
+  ctx: Context,
+  budget: PowerCallBudget,
+): Promise<string | undefined> {
+  const checked: Resolution[] = [resolution];
+  const hits: string[] = [];
+  for (const other of ResolutionSchema.options) {
+    if (other === resolution) continue;
+    ctx.signal.throwIfAborted();
+    if (getPowerService().outOfTime(budget)) break;
+    let dictionary: ParameterDictionary;
+    try {
+      dictionary = await getPowerService().dictionary(community, other, ctx, budget);
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      if (getPowerService().outOfTime(budget)) break;
+      if (!(error instanceof McpError) || error.code === JsonRpcErrorCode.RequestCancelled)
+        throw error;
+      if (error.code === JsonRpcErrorCode.RateLimited) break;
+      continue;
+    }
+    checked.push(other);
+    const count = searchDictionary(dictionary, other, tokens, false).matches.length;
+    if (count) hits.push(`${other} (${count})`);
+  }
+  return composeNotices(
+    hits.length
+      ? `Matching codes by temporalResolution: ${hits.join(', ')}. Search again with one of these resolutions.`
+      : undefined,
+    checked.length < ResolutionSchema.options.length
+      ? `Checked ${checked.join(', ')}. Other resolutions could not be checked.`
+      : undefined,
+  );
+}
+
 const SearchEntrySchema = DictionaryEntrySchema.extend({
   code: z.string().describe('Exact source parameter code'),
+  encoding: z.string().optional().describe('How to decode the numeric POWER zone category'),
 });
 
 /** Resolve exact source codes before requesting observations. */
 export const searchParametersTool = tool('nasa_power_search_parameters', {
   title: 'Search NASA POWER parameters',
   description:
-    'Find parameter codes supported by a community and temporalResolution. Every token in filter must match code, name or definition, ignoring case, accents, and punctuation (preserving underscores and decimal numbers); common everyday terms (such as rain, snowfall, dewpoint, cloud cover, DHI, solar radiation, and insolation) also resolve to their NASA parameter codes when any remaining tokens match. Filtering covers the complete dictionary before sorted pagination. Codes NASA lists but does not serve at that resolution are left out, and a notice names any the filter matched. Blank filter browses all codes; pass returned codes to a producing tool.',
+    'Find parameter codes supported by a community and temporalResolution. Every token in filter must match code, name or definition, ignoring case, accents, and punctuation (preserving underscores and decimal numbers); common everyday terms (such as rain, snowfall, dewpoint, cloud cover, DHI, solar radiation, insolation, soil moisture, high or low temperature, clouds, and sunlight) also resolve to their NASA parameter codes when any remaining tokens match. Filtering covers the complete dictionary before sorted pagination. Codes NASA lists but does not serve at that resolution are left out, and a notice names any the filter matched. A miss suggests other resolutions with matching codes. Blank filter browses all codes; pass returned codes to a producing tool.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.strictObject({
     community: optionalBlank(
@@ -241,7 +337,7 @@ export const searchParametersTool = tool('nasa_power_search_parameters', {
       .max(256)
       .default('')
       .describe(
-        'Local case-, accent-, and punctuation-normalized code/name/definition token filter, including common everyday aliases such as rain, dewpoint, cloud cover, DHI, and solar radiation',
+        'Local case-, accent-, and punctuation-normalized code/name/definition token filter, including common everyday aliases such as rain, dewpoint, cloud cover, DHI, solar radiation, soil moisture, high or low temperature, clouds, and sunlight',
       ),
     offset: optionalBlankNumber(
       z.number().int().min(0).default(0),
@@ -313,46 +409,41 @@ export const searchParametersTool = tool('nasa_power_search_parameters', {
   ],
   async handler(input, ctx) {
     const limit = Math.min(input.limit, 100);
-    const dictionary = await getPowerService().dictionary(
-      input.community,
-      input.temporalResolution,
-      ctx,
+    const power = getPowerService();
+    const budget = power.createCallBudget(ctx);
+    const { community, temporalResolution, filter } = input;
+    const dictionary = await power.dictionary(community, temporalResolution, ctx, budget);
+    const blank = filter.trim().length === 0;
+    const tokens = blank ? [] : tokenizeSearchText(filter);
+    const { matches, unserved, aliased, servedAliases } = searchDictionary(
+      dictionary,
+      temporalResolution,
+      tokens,
+      blank,
     );
-    const isBlankFilter = input.filter.trim().length === 0;
-    const tokens = isBlankFilter ? [] : tokenizeSearchText(input.filter);
-    const filtered =
-      !isBlankFilter && tokens.length === 0
-        ? []
-        : Object.entries(dictionary).filter(([code, entry]) => {
-            if (isBlankFilter) return true;
-            const text = entrySearchText(code, entry);
-            return tokens.every((token) => text.includes(token));
-          });
-    const addedAliases: SearchTermAliasMatch[] = [];
-    if (tokens.length > 0) {
-      const matchedCodes = new Set(filtered.map(([code]) => code));
-      for (const hit of matchSearchTermAliases(tokens, dictionary)) {
-        if (matchedCodes.has(hit.code)) continue;
-        const entry = dictionary[hit.code];
-        if (!entry) continue;
-        matchedCodes.add(hit.code);
-        addedAliases.push(hit);
-        filtered.push([hit.code, entry]);
-      }
+    let alternatives: string | undefined;
+    if (!matches.length && tokens.length) {
+      /** "hourly wind speed" at hourly misses only on the word for the resolution already selected. */
+      const unqualified = tokens.filter((token) => token !== temporalResolution);
+      const here =
+        unqualified.length < tokens.length
+          ? searchDictionary(dictionary, temporalResolution, unqualified, false).matches.length
+          : 0;
+      alternatives = here
+        ? `Remove "${temporalResolution}" from filter: it is the selected temporalResolution, and the remaining words match ${here} ${here === 1 ? 'code' : 'codes'} there.`
+        : await resolutionNotice(
+            community,
+            temporalResolution,
+            tokens,
+            ctx,
+            power.boxBudget(budget, ALTERNATES_LOOKUP_MS),
+          );
     }
-    filtered.sort(([left], [right]) => left.localeCompare(right));
-    const filteredCodes = filtered.map(([code]) => code);
-    const unserved = unservedParameters(filteredCodes, input.temporalResolution);
-    const aliased = aliasedParameters(filteredCodes, input.temporalResolution);
-    const excluded = new Set([...(unserved?.parameters ?? []), ...(aliased?.parameters ?? [])]);
-    const matches = excluded.size ? filtered.filter(([code]) => !excluded.has(code)) : filtered;
-    const servedAliases = excluded.size
-      ? addedAliases.filter((hit) => !excluded.has(hit.code))
-      : addedAliases;
     ctx.signal.throwIfAborted();
-    const pageEntries = matches
-      .slice(input.offset, input.offset + limit)
-      .map(([code, entry]) => SearchEntrySchema.parse({ ...entry, code }));
+    const pageEntries = matches.slice(input.offset, input.offset + limit).map(([code, entry]) => {
+      const encoding = ZONE_ENCODINGS.get(code);
+      return SearchEntrySchema.parse({ ...entry, code, ...(encoding && { encoding }) });
+    });
     const notice = composeNotices(
       input.limit > limit
         ? 'The effective entry limit is 100; larger requested limits are capped.'
@@ -363,8 +454,11 @@ export const searchParametersTool = tool('nasa_power_search_parameters', {
       aliased?.notice,
       everydayAliasNotice(servedAliases),
       !unserved && !aliased && matches.length === 0
-        ? 'No parameters matched this filter for the selected community and temporal resolution. Try NASA terms such as precipitation, irradiance, dew point, cloud, or wind, broaden filter, or use nasa_power_list_reference topic presets.'
+        ? alternatives
+          ? 'No parameters matched this filter for the selected community and temporal resolution.'
+          : 'No parameters matched this filter for the selected community and temporal resolution. Try NASA terms such as precipitation, irradiance, dew point, cloud, or wind, broaden filter, or use nasa_power_list_reference topic presets.'
         : undefined,
+      alternatives,
       utcOnlySearchNotice(pageEntries, input.temporalResolution),
     );
     if (notice) ctx.enrich.notice(notice);

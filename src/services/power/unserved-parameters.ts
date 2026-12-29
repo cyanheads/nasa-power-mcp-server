@@ -43,11 +43,7 @@ const UNSERVED: Partial<Record<Resolution, ReadonlyMap<string, Family>>> = {
   climatology: new Map(family(GDD, 'growing_degree_days')),
 };
 
-/**
- * Climatology codes served only for the precomputed default period (2001 through configured end
- * year); any custom year range answers HTTP 500.
- */
-const CLIMATE_ZONES = new Set(['T_ZONES', 'TM_ZONES', 'H_ZONES']);
+/** POWER precomputes return-period climatology for the configured default period. */
 const RETURN_PERIOD_EXTREMES = new Set(
   (['DB', 'WB'] as const).flatMap((kind) =>
     (['MAX', 'MIN'] as const).flatMap((stat) =>
@@ -93,21 +89,15 @@ export function customYearUnsupportedParameters(
   codes: readonly string[],
   defaultEndYear?: number,
 ): { parameters: string[]; recovery: string } | undefined {
-  const parameters = codes.filter(
-    (code) => CLIMATE_ZONES.has(code) || RETURN_PERIOD_EXTREMES.has(code),
-  );
+  // The Zones API covers thermal and moisture categories but omits hardiness.
+  const parameters = codes.filter((code) => code === 'H_ZONES' || RETURN_PERIOD_EXTREMES.has(code));
   if (!parameters.length) return undefined;
   const hasReturnPeriod = parameters.some((code) => RETURN_PERIOD_EXTREMES.has(code));
-  const hasZone = parameters.some((code) => CLIMATE_ZONES.has(code));
   const period =
     defaultEndYear !== undefined
       ? `${DEFAULT_CLIMATOLOGY_START_YEAR}–${defaultEndYear}`
       : 'the precomputed source period';
-  const recovery = hasReturnPeriod
-    ? hasZone
-      ? `Omit startYear and endYear to retrieve the precomputed climatology period (${period}), or use nasa_power_get_design_conditions for custom-year extreme return-period temperatures (climate-zone codes are precomputed-period only).`
-      : `Omit startYear and endYear to retrieve the precomputed climatology period (${period}), or use nasa_power_get_design_conditions for custom-year extreme return-period temperatures.`
-    : `Omit startYear and endYear to retrieve the precomputed climatology period (${period}) for climate-zone codes.`;
+  const recovery = `Omit startYear and endYear to retrieve the precomputed climatology period (${period}).${parameters.includes('H_ZONES') ? ' For hardiness context over custom years, request T2M_MIN_AVG and read ANN for the mean annual extreme minimum temperature.' : ''}${hasReturnPeriod ? ' Use nasa_power_get_design_conditions for custom-year extreme return-period temperatures.' : ''}`;
   return { parameters, recovery };
 }
 

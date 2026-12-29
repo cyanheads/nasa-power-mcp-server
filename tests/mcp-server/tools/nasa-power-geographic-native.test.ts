@@ -223,7 +223,12 @@ it('replays climate-zone source codes through both surfaces and numeric SQL with
     );
     expect(described.tables[0]?.provenance.envelope).toMatchObject({
       summaries: [],
-      parameters: [expect.objectContaining({ valueKind: 'categorical' })],
+      parameters: [
+        expect.objectContaining({
+          valueKind: 'categorical',
+          encoding: expect.stringContaining('4C'),
+        }),
+      ],
     });
   } finally {
     await fixture.close();

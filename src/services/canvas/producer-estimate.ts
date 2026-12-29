@@ -9,6 +9,7 @@ import {
   type RegionRequest,
   type Resolution,
 } from '../power/types.js';
+import { isMixedZoneRequest } from '../power/zones.js';
 
 /** Today's fixed worst case per producer kind: decoded bodies plus normalized rows. */
 export const PRODUCER_CAP_BYTES = {
@@ -67,7 +68,7 @@ export function estimatePointBytes(request: PowerRequest): number {
   const rows = periods(request);
   return bytes({
     resolution: request.temporalResolution,
-    responses: 1,
+    responses: isMixedZoneRequest(request) ? 2 : 1,
     cells: 0,
     rows,
     values: rows * columns(requestedParameters(request)),
@@ -112,7 +113,7 @@ export function estimateComparisonBytes(request: CompareRequest): number {
   const rows = sitePeriods * locations.length;
   return bytes({
     resolution: request.temporalResolution,
-    responses: locations.length,
+    responses: locations.length * (isMixedZoneRequest(request) ? 2 : 1),
     cells: 0,
     rows,
     values: rows * columns(codes),

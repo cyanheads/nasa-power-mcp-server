@@ -201,6 +201,7 @@ const upstream = (point: (url: URL) => Response, config: object = configuration)
     const url = new URL(String(input));
     if (url.href === CONFIGURATION_URL) return Response.json(config);
     if (url.pathname === POINT_PATH) return point(url);
+    if (url.pathname === '/api/application/zones/point') return fakePower([]).fetch(url);
     throw new Error(`Unexpected request ${url.href}`);
   });
 const pointCalls = (fetcher: ReturnType<typeof upstream>) =>
@@ -247,12 +248,15 @@ describe('PowerService.designConditions', () => {
     expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual([
       CONFIGURATION_URL,
       endpoint,
+      'https://power.larc.nasa.gov/api/application/zones/point?latitude=47.61&longitude=-122.33&start=2020&end=2024&format=JSON',
     ]);
-    expect(fake.requests.map((url) => url.searchParams.has('units'))).toEqual([false]);
+    expect(fake.requests.map((url) => url.searchParams.has('units'))).toEqual([false, false]);
     expect(DesignConditionsSchema.parse(result)).toEqual(result);
     expect(result.request).toEqual({ ...SEATTLE, ...WINDOW });
     expect(result.metadata).toEqual({
       endpointUrl: endpoint,
+      zonesEndpointUrl:
+        'https://power.larc.nasa.gov/api/application/zones/point?latitude=47.61&longitude=-122.33&start=2020&end=2024&format=JSON',
       fetchedAt: expect.stringMatching(/^2026-11-23T00:00:\d{2}\.\d{3}Z$/),
       cacheHit: false,
       api: { name: 'POWER Indicators API', version: 'v2.9.3' },
@@ -317,7 +321,10 @@ describe('PowerService.designConditions', () => {
     const fake = fakePower([]);
     const result = await conditions(fake.fetch, { startYear: 2021, endYear: 2025 });
     expect(result.request).toMatchObject({ startYear: 2021, endYear: 2025 });
-    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests.map((url) => url.pathname)).toEqual([
+      POINT_PATH,
+      '/api/application/zones/point',
+    ]);
   });
 
   it.each([
@@ -367,7 +374,12 @@ describe('PowerService.designConditions', () => {
       ([input]) => String(input) === CONFIGURATION_URL,
     );
     expect(configurationCalls).toHaveLength(1);
-    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests.map((url) => url.pathname)).toEqual([
+      POINT_PATH,
+      '/api/application/zones/point',
+      POINT_PATH,
+      '/api/application/zones/point',
+    ]);
   });
 
   it('fails a configuration without a minimum span as a shape error before any data request', async () => {

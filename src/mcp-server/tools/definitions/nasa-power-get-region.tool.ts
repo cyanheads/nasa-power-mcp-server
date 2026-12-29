@@ -195,7 +195,8 @@ export const getRegionTool = tool('nasa_power_get_region', {
       });
       const callCtx = { ...producerCtx, signal: budget.signal };
       const dataset = await power.region(normalized, callCtx, budget);
-      const dataNotice = composeNotices(aliasNotice, datasetNotices(dataset));
+      const availability = await power.interimAvailability(normalized, [dataset], callCtx, budget);
+      const dataNotice = composeNotices(aliasNotice, datasetNotices(dataset, availability));
       return canvas.presentRegion(
         dataset,
         canvas_id,

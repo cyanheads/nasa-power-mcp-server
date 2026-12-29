@@ -74,6 +74,27 @@ describe('producer estimates from the request', () => {
     ],
     ['climatology, one code', { temporalResolution: 'climatology' }, 743_520],
     [
+      'custom climatology, thermal codes only',
+      {
+        temporalResolution: 'climatology',
+        startYear: 1981,
+        endYear: 1995,
+        selection: { mode: 'parameters', parameters: ['T_ZONES', 'TM_ZONES'] },
+      },
+      744_768,
+    ],
+    [
+      'custom climatology, Zones and an implicit pressure correction',
+      {
+        temporalResolution: 'climatology',
+        startYear: 1981,
+        endYear: 1995,
+        siteElevation: 100,
+        selection: { mode: 'parameters', parameters: ['TM_ZONES'] },
+      },
+      761_152,
+    ],
+    [
       'climatology with an alias group counted at the 64-column cap',
       {
         temporalResolution: 'climatology',
@@ -142,6 +163,17 @@ describe('producer estimates from the request', () => {
     });
     /** Each site's `{"locationId":"location_n","label":"x"}` is 39 bytes on all 31 days. */
     expect(estimateComparisonBytes(request)).toBe(162_955);
+  });
+
+  it('reserves both source responses per site for mixed custom years', () => {
+    const request = CompareRequestSchema.parse({
+      temporalResolution: 'climatology',
+      startYear: 1981,
+      endYear: 1995,
+      locations: ['a', 'b'].map((label, i) => ({ latitude: 40 + i, longitude: -120, label })),
+      selection: { mode: 'parameters', parameters: ['T_ZONES', 'T2M'] },
+    });
+    expect(estimateComparisonBytes(request)).toBe(802_422);
   });
 
   it('caps a comparison at the comparison worst case', () => {

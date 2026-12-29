@@ -11,6 +11,8 @@ import {
   TILTED_ALIAS,
   WIND_SURFACES,
 } from '@/services/power/index.js';
+import { INTERIM_SOLAR } from '@/services/power/notices.js';
+import { ZONE_ENCODINGS } from '@/services/power/zones.js';
 
 const TopicSchema = z
   .enum(['presets', 'communities', 'coverage', 'missing_data', 'wind_surfaces', 'dataframes'])
@@ -175,6 +177,8 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
         'Recent records can be missing because release latency differs by product; current dates are allowed without guaranteeing valid observations.',
         'IMERG (daily, monthly, climatology) and TEMPO (hourly) parameters are served only in UTC; requesting them under the default LST time standard returns fill values.',
         'Recent months may use interim sources: GEOSIT (near-real-time meteorology, overwritten when MERRA-2 arrives) and FLASHFLUX (interim solar, not climate quality, replaced when CERES SYN1deg arrives).',
+        `For recent daily UTC gaps in ${[...INTERIM_SOLAR].join(', ')}, retry those codes separately under LST. FLASHFLUX can supply interim solar values there. Delivery still varies by date.`,
+        'nasa_power_get_station_validation checks daily POWER and ground network coverage separately. Station records can end before the latest POWER observations.',
         'Monthly annual keys and climatology ANN remain separate from monthly records. Custom point climatology years must be paired, span at least two calendar years and end within current product configuration. Regional climatology accepts no year fields and reports its precomputed source period; use nasa_power_get_climatology for custom point years.',
       );
     } else if (topic === 'missing_data') {
@@ -202,6 +206,9 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
       guidance.push(
         'No complete requested calendar is synthesized. All-null statistics remain null. Annual records never enter monthly means; orientation strings and categorical T_ZONES/TM_ZONES/H_ZONES codes have no arithmetic summaries or numeric comparison sort metrics. Climate-zone codes remain numeric in observations and SQL.',
       );
+      for (const [code, description] of ZONE_ENCODINGS) {
+        entries.push({ code, description, resolutions: ['climatology'] });
+      }
     } else if (topic === 'wind_surfaces') {
       for (const [code, description] of Object.entries(WIND_SURFACES))
         entries.push({
@@ -250,7 +257,7 @@ export const listReferenceTool = tool('nasa_power_list_reference', {
     }
     return {
       topic,
-      verifiedOn: '2026-12-25',
+      verifiedOn: '2026-12-29',
       documentationUrls: [
         'https://power.larc.nasa.gov/docs/services/api/',
         'https://power.larc.nasa.gov/docs/methodology/',

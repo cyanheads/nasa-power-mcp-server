@@ -182,17 +182,28 @@ const date = z
     DATE_FORMAT_MESSAGE,
   )
   .describe('Inclusive Gregorian date in YYYY-MM-DD, YYYY-M-D or YYYYMMDD format');
+/** Daily comparisons use the same coordinate and calendar inputs as observations. */
+export const StationRequestSchema = z.strictObject({
+  latitude,
+  longitude,
+  parameter: CodeSchema.describe(
+    'One daily PRUVE station code, for example T2M, WS10M_MAX or ALLSKY_SFC_SW_DWN',
+  ),
+  startDate: date,
+  endDate: date,
+});
 const year = z.number().int().min(1981).max(9999).describe('Calendar year');
 const UNITS_DESCRIPTION = 'Requested units mode; response units remain authoritative';
 const TIME_STANDARD_DESCRIPTION =
-  'Local solar time or UTC; IMERG and TEMPO parameters are served only in UTC and return fill values under LST';
+  'Local solar time or UTC. IMERG and TEMPO require UTC and return fill values under LST. For recent daily solar data, interim FLASHFLUX values may be available only under LST.';
 const SITE_ELEVATION_DESCRIPTION =
   'Site elevation in meters; supplying it adds PSC to the effective parameter selection';
 const WIND_ELEVATION_DESCRIPTION =
   'Wind correction height in meters; requires windSurface and adds WSC to the effective parameter selection';
 const WIND_SURFACE_DESCRIPTION =
   'Wind surface paired with windElevation; airport_ice and airport ice alias airportice';
-const SORT_DESCRIPTION = 'Optional comparable annual or observation mean sort';
+const SORT_DESCRIPTION =
+  'Sort by a selected numeric parameter or a numeric member of a selected group, using comparable annual values or observation means. Group codes, orientations and climate zone categories are not sortable.';
 
 const common = {
   community: CommunitySchema.default('RE'),
@@ -416,6 +427,7 @@ export type PeriodKind = z.infer<typeof PeriodKindSchema>;
 export const ParameterMetadataSchema = z.object({
   code: CodeSchema,
   longName: z.string().optional().describe('Long parameter name supplied by NASA'),
+  encoding: z.string().optional().describe('How to decode the numeric POWER zone category'),
   units: z.string().optional().describe('Exact source units without conversion'),
   valueKind: z
     .enum(['number', 'categorical', 'orientation'])
@@ -432,6 +444,10 @@ export type ParameterMetadata = z.infer<typeof ParameterMetadataSchema>;
 /** Provenance uses only fields actually returned by NASA. */
 export const PowerMetadataSchema = z.object({
   endpointUrl: z.string().describe('Exact NASA endpoint URL used for retrieval'),
+  zonesEndpointUrl: z
+    .string()
+    .optional()
+    .describe('POWER Zones API source for custom-year thermal codes'),
   fetchedAt: z.string().describe('Original retrieval timestamp, retained on cache hits'),
   cacheHit: z.boolean().describe('Whether this response reuses cached source data'),
   api: z
@@ -687,6 +703,7 @@ export type PowerConfiguration = z.infer<typeof PowerConfigurationSchema>;
 /** Access information is injected independently of scientific payloads. */
 export type AccessMetadata = {
   endpointUrl: string;
+  zonesEndpointUrl?: string;
   fetchedAt: string;
   cacheHit: boolean;
   effectiveParameters?: string[];
@@ -790,6 +807,20 @@ const designEntry = {
 };
 /** Labeled design conditions with provenance; values are POWER's, fills and absent months null. */
 export const DesignConditionsSchema = z.object({
+  climateZone: z
+    .object({
+      label: z
+        .string()
+        .describe('ASHRAE thermal zone and applicable moisture suffix, such as 0A or 8'),
+      thermalZone: z.number().int().min(0).max(8).describe('POWER T_ZONES thermal category'),
+      moistureSubtype: z
+        .enum(['A', 'B', 'C'])
+        .nullable()
+        .describe('A (humid), B (dry), C (marine), or null in zones 7 and 8'),
+      code: z.number().int().describe('Original POWER TM_ZONES code'),
+    })
+    .nullable()
+    .describe('POWER Zones API classification for the same years, null when unavailable'),
   request: z
     .object({
       latitude,
@@ -801,6 +832,9 @@ export const DesignConditionsSchema = z.object({
   metadata: z
     .object({
       endpointUrl: z.string().describe('Exact NASA endpoint URL used for retrieval'),
+      zonesEndpointUrl: z
+        .string()
+        .describe('POWER Zones API request for the resolved design years'),
       fetchedAt: z.string().describe('Original retrieval timestamp, retained on cache hits'),
       cacheHit: z.boolean().describe('Whether this response reuses cached source data'),
       api: z

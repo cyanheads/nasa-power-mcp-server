@@ -41,7 +41,7 @@ function serve(point?: (url: URL) => Response) {
   });
 }
 const pointUrls = () => sent.filter((url) => url.pathname === POINT_PATH);
-/** Run the tool past the pacer's 2 s start gap (configuration, then point). */
+/** Run past the pacer's 2 s gaps for configuration, Indicators and Zones. */
 async function call(args: Parameters<typeof runToolContract<typeof getDesignConditionsTool>>[1]) {
   const pending = runToolContract(getDesignConditionsTool, args);
   await vi.advanceTimersByTimeAsync(5_000);
@@ -68,7 +68,11 @@ function expectParity(result: Awaited<ReturnType<typeof runToolContract>>) {
   const decoded = markdownText(text(result));
   for (const entry of [...data.indicators, ...data.monthly])
     expect(decoded, entry.code).toContain(row(entry));
-  for (const line of leaves({ request: data.request, metadata: data.metadata }))
+  for (const line of leaves({
+    request: data.request,
+    metadata: data.metadata,
+    climateZone: data.climateZone,
+  }))
     expect(decoded).toContain(line);
   return { data, decoded };
 }
@@ -211,6 +215,7 @@ describe('nasa_power_get_design_conditions', () => {
     ).toEqual([
       [CONFIGURATION_PATH, null, null, false],
       [POINT_PATH, '2001', '2025', false],
+      ['/api/application/zones/point', '2001', '2025', false],
     ]);
     const { data } = expectParity(result);
     expect(data.request).toEqual({ ...SEATTLE, startYear: 2001, endYear: 2025 });

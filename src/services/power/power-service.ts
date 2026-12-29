@@ -14,19 +14,30 @@ import {
   datasetLimitError,
   describePowerError,
   powerError,
+  STATION_REJECTION_RECOVERY,
   shapeError,
   type UpstreamDataContext,
   upstreamSizeRejectionRecovery,
   windowError,
 } from './errors.js';
+import { type InterimAvailability, InterimAvailabilitySchema } from './interim-availability.js';
 import {
   normalizePoint,
   normalizeRegion,
   PointPayloadSchema,
   RegionPayloadSchema,
   requestedParameters,
+  withZones,
+  ZonesPayloadSchema,
 } from './normalize.js';
 import { TILTED_ALIAS } from './presets.js';
+import {
+  StationCatalogSchema,
+  StationPayloadSchema,
+  type StationRequest,
+  stationValidation,
+  stationWindow,
+} from './station-validation.js';
 import {
   type Community,
   type DesignConditions,
@@ -54,6 +65,7 @@ import {
   rewriteAliasedParameters,
   unservedParameters,
 } from './unserved-parameters.js';
+import { designZone, isThermalZone } from './zones.js';
 
 /** One producing operation owns this shared attempt/decoded-byte budget. */
 export type PowerCallBudget = {
@@ -93,6 +105,12 @@ function sourceHeaders(response: Response): SourceHeaders {
   };
 }
 const origin = 'https://power.larc.nasa.gov';
+/** Time box for the climate zone beside design conditions: the pacer's gap plus a slow cold answer. */
+const ZONES_LOOKUP_MS = POWER_LIMITS.startGapMs + 10_000;
+/** Time box for the availability feed: the pacer's gap plus its first answer after sitting idle. */
+const AVAILABILITY_LOOKUP_MS = POWER_LIMITS.startGapMs + 8_000;
+/** Pause after a failed availability lookup, so an outage delays one call rather than every call. */
+const AVAILABILITY_RETRY_MS = 5 * 60_000;
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success)
@@ -108,6 +126,8 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 export class PowerService {
   private readonly fetcher: typeof globalThis.fetch;
   private readonly now: () => number;
+  /** Clock time before which a failed availability lookup is not repeated. */
+  private availabilityRetryAt = 0;
   private readonly pacer = createPacer({
     name: 'nasa-power',
     maxConcurrent: 1,
@@ -135,14 +155,18 @@ export class PowerService {
   createCallBudget(
     ctx: Context,
     comparison = false,
-    options: { deadlineMs?: number; onHeldBytes?: (total: number) => void } = {},
+    options: {
+      deadlineMs?: number;
+      onHeldBytes?: (total: number) => void;
+      mixedZoneSites?: number;
+    } = {},
   ): PowerCallBudget {
     const deadlineMs = options.deadlineMs ?? POWER_LIMITS.deadlineMs;
     let heldBytes = 0;
     return {
       deadlineAt: this.now() + deadlineMs,
       signal: AbortSignal.any([ctx.signal, this.shutdown.signal, AbortSignal.timeout(deadlineMs)]),
-      maxAttempts: comparison ? POWER_LIMITS.comparisonAttempts : 6,
+      maxAttempts: comparison ? POWER_LIMITS.comparisonAttempts + (options.mixedZoneSites ?? 0) : 6,
       maxBodyBytes: comparison ? POWER_LIMITS.comparisonBodyBytes : POWER_LIMITS.bodyBytes,
       comparison,
       attempts: 0,
@@ -280,6 +304,7 @@ export class PowerService {
     response: Response,
     text: string,
     schema: z.ZodType<T>,
+    surface: DatasetLimitSurface,
     dataContext?: UpstreamDataContext,
   ): T {
     if (!response.ok) {
@@ -308,9 +333,12 @@ export class PowerService {
           retryAfter: response.headers.get('retry-after') ?? '2',
         });
       if (response.status === 422 || response.status === 400) {
-        const recoveryHint = dataContext
-          ? upstreamSizeRejectionRecovery(dataContext, response.status, messages)
-          : undefined;
+        const recoveryHint =
+          surface === 'station_validation'
+            ? STATION_REJECTION_RECOVERY
+            : dataContext
+              ? upstreamSizeRejectionRecovery(dataContext, response.status, messages)
+              : undefined;
         throw powerError(
           'upstream_rejected',
           'NASA POWER rejected the request.',
@@ -367,17 +395,21 @@ export class PowerService {
         headers: hit.headers,
       };
     const surface: DatasetLimitSurface =
-      url.pathname === '/api/system/manager/parameters' || url.pathname.endsWith('/configuration')
+      url.pathname === '/api/system/manager/parameters' ||
+      url.pathname === '/api/pruve/utilities/parameters' ||
+      url.pathname.endsWith('/configuration')
         ? 'reference'
-        : url.pathname.startsWith('/api/application/indicators/')
-          ? 'design_conditions'
-          : budget.comparison
-            ? 'comparison'
-            : dataContext?.kind === 'region'
-              ? 'region'
-              : dataContext?.temporalResolution === 'climatology'
-                ? 'climatology'
-                : 'point';
+        : url.pathname === '/api/pruve/statistics/validation'
+          ? 'station_validation'
+          : url.pathname.startsWith('/api/application/indicators/')
+            ? 'design_conditions'
+            : budget.comparison
+              ? 'comparison'
+              : dataContext?.kind === 'region'
+                ? 'region'
+                : dataContext?.temporalResolution === 'climatology'
+                  ? 'climatology'
+                  : 'point';
     const maxRetries = 1;
     /** The last transient failure withRetry judged, which a retry-exhausted wrapper carries as its cause. */
     let failure: unknown;
@@ -430,7 +462,7 @@ export class PowerService {
               let value: T;
               try {
                 this.remaining(budget);
-                value = this.decode(response, text, schema, dataContext);
+                value = this.decode(response, text, schema, surface, dataContext);
                 this.remaining(budget);
               } catch (error) {
                 /** A failed attempt's body is discarded, so the call no longer holds it. */
@@ -500,6 +532,110 @@ export class PowerService {
       throw error;
     }
   }
+  /**
+   * A budget that ends within `timeoutMs` while charging the parent's attempts and bytes, so work
+   * under it can run out of time and leave the call some of its own.
+   */
+  boxBudget(
+    budget: PowerCallBudget,
+    timeoutMs: number,
+    attempts = Number.POSITIVE_INFINITY,
+  ): PowerCallBudget {
+    return {
+      ...budget,
+      maxAttempts: Math.min(budget.maxAttempts, budget.attempts + attempts),
+      signal: AbortSignal.any([budget.signal, AbortSignal.timeout(timeoutMs)]),
+      deadlineAt: Math.min(budget.deadlineAt, this.now() + timeoutMs),
+      get attempts() {
+        return budget.attempts;
+      },
+      set attempts(count) {
+        budget.attempts = count;
+      },
+      get decodedBytes() {
+        return budget.decodedBytes;
+      },
+      set decodedBytes(bytes) {
+        budget.decodedBytes = bytes;
+      },
+      get heldBytes() {
+        return budget.heldBytes;
+      },
+      set heldBytes(bytes) {
+        budget.heldBytes = bytes;
+      },
+    };
+  }
+  /** Whether a budget's time is over, by its signal or its clock. */
+  outOfTime(budget: PowerCallBudget): boolean {
+    return budget.signal.aborted || budget.deadlineAt <= this.now();
+  }
+  /**
+   * Run a supplemental lookup in its own time box, charged to the call's attempts and bytes. Its
+   * failure or timeout is returned as a reason, so the primary data already in hand still ships;
+   * a caller abort or a spent call deadline throws.
+   */
+  private async supplement<T>(
+    budget: PowerCallBudget,
+    limits: { timeoutMs: number; attempts: number },
+    lookup: (boxed: PowerCallBudget) => Promise<T>,
+  ): Promise<{ value: T } | { unavailable: string }> {
+    const boxed = this.boxBudget(budget, limits.timeoutMs, limits.attempts);
+    try {
+      return { value: await lookup(boxed) };
+    } catch (error) {
+      this.remaining(budget);
+      if (this.outOfTime(boxed)) return { unavailable: 'The lookup timed out.' };
+      if (!(error instanceof McpError)) throw error;
+      return { unavailable: error.message };
+    }
+  }
+  /**
+   * Optional coverage lookup after all observations. Reserve the producer's remaining time for
+   * presentation when even one paced dashboard request might exhaust it. A full comparison
+   * may still reuse an hourly cache entry after spending its last attempt. A failed lookup is not
+   * repeated for five minutes.
+   */
+  async interimAvailability(
+    request: { temporalResolution: Resolution; timeStandard: 'LST' | 'UTC' },
+    sites: readonly { metadata: { sources?: readonly string[] | undefined } }[],
+    ctx: Context,
+    budget: PowerCallBudget,
+  ): Promise<InterimAvailability | undefined> {
+    if (request.temporalResolution !== 'daily' && request.temporalResolution !== 'hourly')
+      return undefined;
+    const eligible = sites.some((site) =>
+      site.metadata.sources?.some((source) => {
+        const code = source.trim().toUpperCase();
+        return (
+          code === 'GEOSIT' ||
+          (code === 'FLASHFLUX' &&
+            request.timeStandard === 'LST' &&
+            request.temporalResolution === 'daily')
+        );
+      }),
+    );
+    if (!eligible) return undefined;
+    const url = new URL('/api/system/resources/dashboard/availability', origin);
+    const remainingMs = this.remaining(budget);
+    if (
+      (this.now() < this.availabilityRetryAt ||
+        remainingMs <= AVAILABILITY_LOOKUP_MS + POWER_LIMITS.startGapMs ||
+        budget.attempts >= budget.maxAttempts ||
+        budget.decodedBytes >= budget.maxBodyBytes) &&
+      !this.cached(url.href)
+    )
+      return undefined;
+    const result = await this.supplement(
+      budget,
+      { timeoutMs: AVAILABILITY_LOOKUP_MS, attempts: 1 },
+      (boxed) => this.load(url, InterimAvailabilitySchema, ctx, boxed, 3_600_000),
+    );
+    if ('value' in result) return result.value.value;
+    this.availabilityRetryAt = this.now() + AVAILABILITY_RETRY_MS;
+    return undefined;
+  }
+
   /** Complete dictionary for one exact community/resolution pair. */
   async dictionary(
     community: Community,
@@ -622,7 +758,7 @@ export class PowerService {
     request: PowerRequest | RegionRequest,
     ctx: Context,
     budget: PowerCallBudget,
-  ): Promise<{ codes: string[]; dictionary: ParameterDictionary }> {
+  ): Promise<{ codes: string[]; dictionary: ParameterDictionary; zonesUrl?: URL }> {
     this.validateWindow(request);
     if ('selection' in request) {
       if (
@@ -716,9 +852,10 @@ export class PowerService {
         product.end ?? local.end,
       );
     }
+    let zonesUrl: URL | undefined;
     if (
       request.temporalResolution === 'climatology' &&
-      'startYear' in request &&
+      'latitude' in request &&
       request.startYear !== undefined &&
       request.endYear !== undefined
     ) {
@@ -728,6 +865,8 @@ export class PowerService {
         defaultEndYear !== undefined &&
         request.endYear === defaultEndYear;
       if (!isDefaultPeriod) {
+        if (codes.some(isThermalZone))
+          zonesUrl = this.applicationUrl('zones', request, request.startYear, request.endYear);
         const restricted = customYearUnsupportedParameters(codes, defaultEndYear);
         if (restricted)
           throw powerError(
@@ -754,7 +893,23 @@ export class PowerService {
         `Unsupported parameters: ${unsupported.join(', ')}`,
         { parameters: unsupported },
       );
-    return { codes, dictionary };
+    return { codes, dictionary, ...(zonesUrl && { zonesUrl }) };
+  }
+  private applicationUrl(
+    product: 'zones' | 'indicators',
+    point: { latitude: number; longitude: number },
+    startYear: number,
+    endYear: number,
+  ): URL {
+    const url = new URL(`/api/application/${product}/point`, origin);
+    url.search = new URLSearchParams({
+      latitude: String(point.latitude),
+      longitude: String(point.longitude),
+      start: String(startYear),
+      end: String(endYear),
+      format: 'JSON',
+    }).toString();
+    return url;
   }
   private url(request: PowerRequest | RegionRequest, codes: string[]): URL {
     const url = new URL(
@@ -804,13 +959,32 @@ export class PowerService {
     budget = this.createCallBudget(ctx),
   ): Promise<PowerDataset> {
     const request = this.normalizePointRequest(input);
-    const { codes, dictionary } = await this.prepare(request, ctx, budget);
-    const url = this.url(request, codes);
-    const result = await this.load(url, PointPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs, {
-      kind: 'point',
-      temporalResolution: request.temporalResolution,
-      effectiveParameterCount: codes.length,
-    });
+    const { codes, dictionary, zonesUrl } = await this.prepare(request, ctx, budget);
+    const temporalCodes = zonesUrl ? codes.filter((code) => !isThermalZone(code)) : codes;
+    const temporalUrl = temporalCodes.length ? this.url(request, temporalCodes) : undefined;
+    const temporal = temporalUrl
+      ? await this.load(temporalUrl, PointPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs, {
+          kind: 'point',
+          temporalResolution: request.temporalResolution,
+          effectiveParameterCount: temporalCodes.length,
+        })
+      : undefined;
+    const zones = zonesUrl
+      ? await this.load(zonesUrl, ZonesPayloadSchema, ctx, budget, POWER_LIMITS.dataTtlMs, {
+          kind: 'point',
+          temporalResolution: 'climatology',
+          effectiveParameterCount: codes.length - temporalCodes.length,
+        })
+      : undefined;
+    const result = zones
+      ? {
+          value: withZones(temporal?.value, zones.value, codes),
+          fetchedAt: temporal?.fetchedAt ?? zones.fetchedAt,
+          cacheHit: zones.cacheHit && (!temporal || temporal.cacheHit),
+        }
+      : temporal;
+    const url = temporalUrl ?? zonesUrl;
+    if (!url || !result) throw new Error('Validated POWER selection has no data source');
     const surface: DatasetLimitSurface = budget.comparison
       ? 'comparison'
       : request.temporalResolution === 'climatology'
@@ -824,12 +998,44 @@ export class PowerService {
         fetchedAt: result.fetchedAt,
         cacheHit: result.cacheHit,
         effectiveParameters: codes,
+        ...(zonesUrl && { zonesEndpointUrl: zonesUrl.href }),
       },
       dictionary,
       surface,
     );
     this.remaining(budget);
     return dataset;
+  }
+  /** Compare daily observations at the station selected by PRUVE, sharing one call deadline. */
+  async stationValidation(input: StationRequest, ctx: Context) {
+    const budget = this.createCallBudget(ctx);
+    const catalog = await this.load(
+      new URL('/api/pruve/utilities/parameters', origin),
+      StationCatalogSchema,
+      ctx,
+      budget,
+      POWER_LIMITS.referenceTtlMs,
+    );
+    const window = stationWindow(input, catalog.value);
+    const { latitude, longitude, parameter, startDate, endDate } = window.request;
+    const url = new URL('/api/pruve/statistics/validation', origin);
+    url.search = new URLSearchParams({
+      temporal: 'daily',
+      parameter,
+      start: startDate,
+      end: endDate,
+      latitude: String(latitude),
+      longitude: String(longitude),
+      compact: 'true',
+    }).toString();
+    const { value, fetchedAt, cacheHit } = await this.load(
+      url,
+      StationPayloadSchema,
+      ctx,
+      budget,
+      POWER_LIMITS.dataTtlMs,
+    );
+    return stationValidation(window, value, { endpointUrl: url.toString(), fetchedAt, cacheHit });
   }
   /** Retrieve a complete bounded native-grid regional profile. */
   async region(
@@ -890,14 +1096,8 @@ export class PowerService {
       POWER_LIMITS.referenceTtlMs,
     );
     const years = resolveDesignYears(request, configuration.value);
-    const url = new URL('/api/application/indicators/point', origin);
-    url.search = new URLSearchParams({
-      latitude: String(request.latitude),
-      longitude: String(request.longitude),
-      start: String(years.startYear),
-      end: String(years.endYear),
-      format: 'JSON',
-    }).toString();
+    const url = this.applicationUrl('indicators', request, years.startYear, years.endYear);
+    const zonesUrl = this.applicationUrl('zones', request, years.startYear, years.endYear);
     const result = await this.load(
       url,
       DesignConditionsPayloadSchema,
@@ -910,11 +1110,28 @@ export class PowerService {
       { latitude: request.latitude, longitude: request.longitude, ...years },
       {
         endpointUrl: url.toString(),
+        zonesEndpointUrl: zonesUrl.href,
         fetchedAt: result.fetchedAt,
         cacheHit: result.cacheHit,
         ...result.headers,
       },
     );
+    /** Indicators alone can take 16 s, so a hung Zones lookup may not spend the rest of the deadline. */
+    const zones = await this.supplement(
+      budget,
+      {
+        timeoutMs: Math.min(ZONES_LOOKUP_MS, Math.max(1, this.remaining(budget) - 1_000)),
+        attempts: POWER_LIMITS.attempts,
+      },
+      (boxed) => this.load(zonesUrl, ZonesPayloadSchema, ctx, boxed, POWER_LIMITS.dataTtlMs),
+    );
+    if ('value' in zones) conditions.climateZone = designZone(zones.value.value);
+    if (!conditions.climateZone)
+      ctx.enrich.notice(
+        'value' in zones
+          ? 'POWER Zones API returned missing or inconsistent climate-zone codes.'
+          : `POWER Zones API climate zone unavailable. ${zones.unavailable}`,
+      );
     this.remaining(budget);
     return conditions;
   }

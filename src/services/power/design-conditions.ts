@@ -223,6 +223,7 @@ export function resolveDesignYears(
 /** Access provenance for one response; version and sources arrive only as response headers. */
 type DesignConditionsAccess = {
   endpointUrl: string;
+  zonesEndpointUrl: string;
   fetchedAt: string;
   cacheHit: boolean;
   appVersion?: string;
@@ -272,8 +273,10 @@ export function normalizeDesignConditions(
     .filter(Boolean);
   return {
     request,
+    climateZone: null,
     metadata: {
       endpointUrl: access.endpointUrl,
+      zonesEndpointUrl: access.zonesEndpointUrl,
       fetchedAt: access.fetchedAt,
       cacheHit: access.cacheHit,
       api: {

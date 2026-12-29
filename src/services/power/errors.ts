@@ -10,6 +10,10 @@ export const REFERENCE_LIMIT_RECOVERY =
 export const DESIGN_CONDITIONS_LIMIT_RECOVERY =
   'Retry later; if the design-conditions response still exceeds the size limit, report it to the server maintainer. Year range changes do not reduce the fixed Indicators summary response.';
 
+/** PRUVE uses its own station catalog, separate from the observation dictionaries. */
+export const STATION_REJECTION_RECOVERY =
+  'Check the NASA message and choose a different station comparison window.';
+
 /** Approximate NASA POWER hourly JSON value ceiling (parameters × hours). */
 export const HOURLY_JSON_APPROX_VALUES = 300_000;
 
@@ -22,7 +26,14 @@ export type DatasetLimitUnit = 'bytes' | 'columns' | 'rows' | 'characters';
 
 /** Caller surface used to tailor `dataset_limit` narrowing guidance. */
 export type DatasetLimitSurface =
-  'point' | 'climatology' | 'region' | 'comparison' | 'design_conditions' | 'reference' | 'generic';
+  | 'point'
+  | 'climatology'
+  | 'region'
+  | 'comparison'
+  | 'design_conditions'
+  | 'station_validation'
+  | 'reference'
+  | 'generic';
 
 /** Structured bounds reported when a dataset exceeds a configured workload limit. */
 export type DatasetLimitDetails = {
@@ -103,6 +114,8 @@ export function datasetLimitRecovery(
 ): string {
   if (surface === 'reference') return REFERENCE_LIMIT_RECOVERY;
   if (surface === 'design_conditions') return DESIGN_CONDITIONS_LIMIT_RECOVERY;
+  if (surface === 'station_validation')
+    return 'Shorten the daily station comparison window and retry.';
   if (limit === 'columns') {
     if (surface === 'region')
       return 'Request a single concrete parameter code rather than one that expands into many columns, and retry.';

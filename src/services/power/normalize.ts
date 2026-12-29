@@ -20,6 +20,7 @@ import {
   type Resolution,
   type Selection,
 } from './types.js';
+import { isThermalZone, ZONE_ENCODINGS } from './zones.js';
 
 const jsonFields = z.record(z.string(), JsonValueSchema);
 const HeaderSchema = z
@@ -56,6 +57,13 @@ const sharedPayload = {
 };
 /** Source schemas validate sparsity before any normalization. */
 export const PointPayloadSchema = FeatureSchema.extend(sharedPayload);
+/** Application Zones returns one scalar per code instead of maps keyed by month. */
+export const ZonesPayloadSchema = PointPayloadSchema.extend({
+  properties: z.object({
+    parameter: z.object({ T_ZONES: z.number().int(), TM_ZONES: z.number().int() }),
+  }),
+});
+export type ZonesPayload = z.infer<typeof ZonesPayloadSchema>;
 export const RegionPayloadSchema = z
   .object({
     type: z.literal('FeatureCollection'),
@@ -158,6 +166,7 @@ function metadata(
   } = payload;
   return {
     endpointUrl: access.endpointUrl,
+    ...(access.zonesEndpointUrl && { zonesEndpointUrl: access.zonesEndpointUrl }),
     fetchedAt: access.fetchedAt,
     cacheHit: access.cacheHit,
     unitsMode: request.units,
@@ -239,17 +248,19 @@ function parameters(
     )
       throw shapeError(`Invalid metadata for ${code}`);
     const statistic = parameterStatistic(code, resolution, dictionary);
+    const encoding = ZONE_ENCODINGS.get(code);
     return {
       code,
       ...(typeof units === 'string' ? { units } : {}),
       ...(typeof longname === 'string' ? { longName: longname } : {}),
       valueKind:
-        code === 'T_ZONES' || code === 'TM_ZONES' || code === 'H_ZONES' || units === 'zones'
+        encoding !== undefined || units === 'zones'
           ? 'categorical'
           : units === 'N/S Orientation' || code.endsWith('_ORT')
             ? 'orientation'
             : 'number',
       ...(statistic !== undefined ? { statistic } : {}),
+      ...(encoding !== undefined ? { encoding } : {}),
       extra,
     };
   });
@@ -277,7 +288,12 @@ function featureRows(
   )
     throw shapeError('Invalid source coordinates');
   const series = feature.properties.parameter;
-  const keys = [...new Set(Object.values(series).flatMap((values) => Object.keys(values)))];
+  const keys = [
+    ...new Set([
+      ...Object.values(series).flatMap((values) => Object.keys(values)),
+      ...(meta.zonesEndpointUrl ? [...months, 'ANN'] : []),
+    ]),
+  ];
   if (priorRows + keys.length > POWER_LIMITS.rows)
     throw datasetLimitError({
       message: cellId
@@ -389,6 +405,29 @@ export function assertDatasetBounds(
   }
   return bytes;
 }
+/** Merge selected scalar codes before computing omissions, row limits and summaries. */
+export function withZones(
+  temporal: PointPayload | undefined,
+  zones: ZonesPayload,
+  codes: string[],
+): PointPayload {
+  const parameter = { ...temporal?.properties.parameter };
+  const parameters = { ...temporal?.parameters };
+  for (const code of codes.filter(isThermalZone)) {
+    const value = zones.properties.parameter[code];
+    // The temporal header's fill sentinel can differ from the Zones sentinel.
+    parameter[code] = value === zones.header?.fill_value ? {} : { ANN: value };
+    const detail = zones.parameters?.[code];
+    if (detail) parameters[code] = detail;
+  }
+  return PointPayloadSchema.parse({
+    ...(temporal ?? zones),
+    properties: { parameter },
+    parameters,
+    messages: [...(temporal?.messages ?? []), ...(zones.messages ?? [])],
+  });
+}
+
 /** Normalize one validated point without network or clock access. */
 export function normalizePoint(
   payload: PointPayload,

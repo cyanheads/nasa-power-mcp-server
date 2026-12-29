@@ -1043,7 +1043,10 @@ describe('provenance headers held with a cached body', () => {
     const instance = service(fake.fetch);
     const cold = await call(instance);
     const hit = await call(instance);
-    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests.map((url) => url.pathname)).toEqual([
+      '/api/application/indicators/point',
+      '/api/application/zones/point',
+    ]);
     expect(hit.metadata).toMatchObject({
       cacheHit: true,
       fetchedAt: cold.metadata.fetchedAt,
@@ -1069,7 +1072,12 @@ describe('provenance headers held with a cached body', () => {
     await vi.advanceTimersByTimeAsync(POWER_LIMITS.dataTtlMs);
     const refreshed = await call(instance);
     const hit = await call(instance);
-    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests.map((url) => url.pathname)).toEqual([
+      '/api/application/indicators/point',
+      '/api/application/zones/point',
+      '/api/application/indicators/point',
+      '/api/application/zones/point',
+    ]);
     expect([refreshed.metadata.cacheHit, hit.metadata.cacheHit]).toEqual([false, true]);
     expect([refreshed.metadata.api.version, hit.metadata.api.version]).toEqual([
       'v2.9.4',
@@ -1296,7 +1304,7 @@ describe('monthly/climatology statistic metadata (#50)', () => {
 });
 
 describe('custom-year climatology refusal and PRECTOT aliasing (#51)', () => {
-  const zoneCodes = ['T_ZONES', 'TM_ZONES', 'H_ZONES'] as const;
+  const zoneCodes = ['H_ZONES'] as const;
   const returnPeriodCodes = (['DB', 'WB'] as const).flatMap((kind) =>
     (['MAX', 'MIN'] as const).flatMap((stat) =>
       (['05', '10', '20', '50'] as const).map((period) => `CD_${kind}_EXTREME_${stat}_${period}`),
@@ -1326,10 +1334,15 @@ describe('custom-year climatology refusal and PRECTOT aliasing (#51)', () => {
       if (path.includes('/parameters?'))
         return Response.json(
           Object.fromEntries(
-            ['T2M', 'PRECTOT', 'PRECTOTCORR', 'IMERG_PRECTOT', ...allRestricted].map((c) => [
-              c,
-              {},
-            ]),
+            [
+              'T2M',
+              'PRECTOT',
+              'PRECTOTCORR',
+              'IMERG_PRECTOT',
+              'T_ZONES',
+              'TM_ZONES',
+              ...allRestricted,
+            ].map((c) => [c, {}]),
           ),
         );
       const parsed = new URL(path);
@@ -1413,7 +1426,7 @@ describe('custom-year climatology refusal and PRECTOT aliasing (#51)', () => {
           endDate: undefined,
           startYear: 2001,
           endYear: 2024,
-          selection: { mode: 'parameters', parameters: ['T2M', 'T_ZONES'] },
+          selection: { mode: 'parameters', parameters: ['T2M', 'T_ZONES', 'H_ZONES'] },
         }),
         createMockContext(),
       )
@@ -1421,7 +1434,7 @@ describe('custom-year climatology refusal and PRECTOT aliasing (#51)', () => {
     await vi.advanceTimersByTimeAsync(5000);
     const err = await subRange;
     expect(err).toMatchObject({
-      data: { reason: 'unsupported_parameter', parameters: ['T_ZONES'] },
+      data: { reason: 'unsupported_parameter', parameters: ['H_ZONES'] },
     });
     expect(err.message).not.toContain('T2M');
     expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([

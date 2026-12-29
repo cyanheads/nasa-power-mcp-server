@@ -45,6 +45,101 @@ function makeDataset(overrides: Partial<NoticeableDataset> = {}): NoticeableData
   };
 }
 
+describe('daily solar tails and explicit climatology variants', () => {
+  const code = 'ALLSKY_SFC_SW_DWN';
+  const request = { temporalResolution: 'daily', timeStandard: 'UTC' } as const;
+  const parameters = [{ code }];
+  const start = row({ [code]: 0 });
+  const end = row({ date: '2024-01-02', periodKey: '20240102', [code]: null });
+
+  it('keeps interior, LST and non-interim gaps quiet, even when cells arrive out of order', () => {
+    for (const dataset of [
+      makeDataset({ request, parameters, rows: [end, start, { ...end, [code]: 4 }] }),
+      makeDataset({ parameters, rows: [start, end] }),
+      makeDataset({
+        request,
+        parameters: [{ code: 'ALLSKY_SFC_SW_DNI' }],
+        rows: [row({ ALLSKY_SFC_SW_DNI: 1 }), row({ ALLSKY_SFC_SW_DNI: null, date: '2024-01-02' })],
+      }),
+    ])
+      expect(datasetNotices(dataset)).toBeUndefined();
+  });
+
+  it('reports the last valid UTC solar date, even if the last cell has no values (#69)', () => {
+    const notice = datasetNotices(makeDataset({ request, parameters, rows: [end, start, end] }));
+    expect(notice).toContain('2024-01-01');
+    expect(notice).toContain('LST');
+  });
+
+  it.each([
+    'ALLSKY_SFC_SW_DWN',
+    'CLRSKY_SFC_SW_DWN',
+    'TOA_SW_DWN',
+    'ALLSKY_SFC_LW_DWN',
+    'CLRSKY_SFC_LW_DWN',
+  ])('directs only %s to LST without inventing a last valid date (#69)', (solar) => {
+    const parameters = [{ code: solar }, { code: 'SFMC' }];
+    const data = makeDataset({
+      request,
+      parameters,
+      rows: [row({ [solar]: null, SFMC: null })],
+    });
+    const notice = datasetNotices(data);
+    expect(notice).toContain(`${solar} (no valid UTC date returned)`);
+    expect(notice).toContain('No valid values for SFMC in this window');
+    expect(notice).toContain('GWETROOT');
+    for (const control of [
+      { ...data, omittedParameters: [{ code: solar }] },
+      { ...data, rows: [row({ date: '1983-12-31', [solar]: null })] },
+      { ...data, request: { ...request, temporalResolution: 'hourly' as const } },
+      { ...data, request: { ...request, temporalResolution: 'monthly' as const } },
+    ])
+      expect(datasetNotices(control)).not.toContain('LST');
+  });
+
+  it('limits source dates to supported products and preserves independent caveats (#77)', () => {
+    const window = { ...request, startDate: '2024-03-02', endDate: '2024-03-05' };
+    const feed = { merra2: { last: '2024-02-28' }, syn1deg: { last: '2024-01-31' } };
+    for (const temporalResolution of ['daily', 'hourly'] as const) {
+      const notice = interimSourcesNotice(
+        ['GEOSIT', 'FLASHFLUX'],
+        { ...window, temporalResolution },
+        feed,
+      );
+      expect(notice).toContain('GEOSIT coverage begins 2024-03-01, before this window');
+      expect(notice).toContain('Part of this window comes from FLASHFLUX');
+      expect(notice).not.toContain('FLASHFLUX coverage');
+    }
+    expect(interimSourcesNotice(['GEOSIT'], { ...window, timeStandard: 'LST' }, feed)).toContain(
+      '2024-02-29',
+    );
+    expect(
+      interimSourcesNotice(['GEOSIT'], window, { ...feed, geosit: { last: '2024-02-27' } }),
+    ).toContain('Part of this window');
+    expect(
+      interimSourcesNotice(['GEOSIT'], { ...window, temporalResolution: 'monthly' }, feed),
+    ).toContain('Part of this window');
+  });
+
+  it('separates climatology floors for solar statistics (#68)', () => {
+    const values = { ALLSKY_KT_SD: 1, MIDDAY_INSOL_MAX: 2, CLRSKY_SFC_SW_DWN_SD: 3 };
+    const notice = datasetNotices(
+      makeDataset({
+        request: {
+          temporalResolution: 'climatology',
+          timeStandard: 'UTC',
+          startYear: 1981,
+          endYear: 2001,
+        },
+        parameters: Object.keys(values).map((key) => ({ code: key })),
+        rows: [row(values)],
+      }),
+    );
+    expect(notice).toContain('CLRSKY_SFC_SW_DWN_SD (earliest year 1984)');
+    expect(notice).toContain('ALLSKY_KT_SD, MIDDAY_INSOL_MAX (earliest year 2001)');
+  });
+});
+
 describe('UTC-only parameter catalog (#49)', () => {
   it.each([
     ['daily', ['IMERG_PRECTOT', 'IMERG_PRECTOT_COUNT', 'IMERG_PRECLIQUID_PROB']],
@@ -784,9 +879,7 @@ describe('climatology partial-coverage notices (#59)', () => {
       'T2M_23',
       'PRECTOTCORR_12',
       'WS10M_00',
-      'SG_SZA_12',
       'CD_DB_EXTREME_MAX_05',
-      'INSOL_CONSEC_01_MIN',
       'ALLSKY_SFC_SW_DWN_24',
       'UNKNOWN_CODE',
     ];
@@ -856,6 +949,10 @@ describe('climatology partial-coverage notices (#59)', () => {
     'CLRSKY_SFC_LW_UP',
     'CLRSKY_KT',
     'TOA_SW_DWN',
+    'EQUIV_NO_SUN_CONSEC_01',
+    'INSOL_CONSEC_MONTH_MIN',
+    'SOLAR_DEFICITS_CONSEC_21',
+    'MAX_SOLAR_DEFICIT',
   ] as const;
 
   const CODES_2001 = [
@@ -885,6 +982,8 @@ describe('climatology partial-coverage notices (#59)', () => {
     'AOD_84',
     'AOD_55_ADJ',
     'MIDDAY_INSOL',
+    'PW',
+    'TS_ADJ',
     'AIRMASS',
     'PSH',
     'ALLSKY_SFC_SW_DWN_MAX',
@@ -902,6 +1001,9 @@ describe('climatology partial-coverage notices (#59)', () => {
     'AIRMASS_12',
     'CLOUD_AMT_06',
     'CLRSKY_SFC_SW_DWN_12',
+    'TS_ADJ_12',
+    'SG_SAA_00',
+    'SG_SZA_23',
   ] as const;
 
   it('flags every curated 1984, 1998, and 2001 code when its start year falls in (startYear, endYear]', () => {

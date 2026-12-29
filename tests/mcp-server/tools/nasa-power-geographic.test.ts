@@ -106,6 +106,8 @@ describe('geographic HTTP contracts', () => {
             'PRECTOTCORR',
             'GDD10',
             'ALLSKY_SFC_SW_DWN_HR_MAX',
+            'ALLSKY_SFC_SW_DWN_HR',
+            'ALLSKY_SFC_SW_DWN_HR_MIN',
             'SI_TRACKER_AVG',
             'SI_TILTED_AVG',
             'SI_TILTED_MIN',
@@ -791,6 +793,80 @@ describe('geographic HTTP contracts', () => {
         expect(text(result)).toContain(key);
     },
   );
+  describe('expanded sort members (#71)', () => {
+    const group = 'SI_EF_TILTED_SURFACE';
+    const optimal = 'SI_TILTED_AVG_OPTIMAL';
+    const orientation = 'SI_TILTED_AVG_OPTIMAL_ANG_ORT';
+    function compare(code: string, parameter?: string) {
+      return settle(
+        runRaw(compareLocationsTool, {
+          locations,
+          selection: { mode: 'parameters', parameters: [code] },
+          ...(parameter && { sort: { parameter, direction: 'desc' } }),
+        }),
+      );
+    }
+    function expanded(member: string, annual: number, units = 'kW-hr/m^2/day') {
+      return Response.json({
+        ...point(),
+        ...feature({ [member]: { JAN: 9, ANN: annual }, [orientation]: { ANN: 'S' } }),
+        parameters: { [member]: { units }, [orientation]: { units: 'N/S Orientation' } },
+      });
+    }
+    it('reports actual expanded columns without a sort', async () => {
+      reply = () => expanded(optimal, 6);
+      const result = await compare(group);
+      expect(result.structuredContent).toMatchObject({
+        locations: locations.map(() => ({ expansions: { [group]: [optimal, orientation] } })),
+        sort: null,
+      });
+      expect(text(result)).toContain(orientation);
+    });
+    it.each([
+      [group, optimal],
+      ['SI_TILTED_MAX', 'SI_TILTED_MAX_OPTIMAL_ANG'],
+      ['SI_TRACKER_AVG', 'SI_TRACKER_AVG_DUAL'],
+      ['ALLSKY_SFC_SW_DWN_HR', 'ALLSKY_SFC_SW_DWN_12'],
+      ['ALLSKY_SFC_SW_DWN_HR_MAX', 'ALLSKY_SFC_SW_DWN_12_MAX'],
+      ['ALLSKY_SFC_SW_DWN_HR_MIN', 'ALLSKY_SFC_SW_DWN_12_MIN'],
+    ])('sorts %s by returned %s after a failed site', async (code, member) => {
+      reply = (url) => {
+        const latitude = Number(url.searchParams.get('latitude'));
+        return latitude === 40
+          ? Response.json({ messages: ['bad site'] }, { status: 422 })
+          : expanded(member, latitude);
+      };
+      const result = await compare(code, member);
+      expect(result.structuredContent).toMatchObject({
+        partial: true,
+        locations: [
+          { locationId: 'location_3', sortMetric: 42 },
+          { locationId: 'location_2', sortMetric: 41 },
+        ],
+        sort: { parameter: member, criterion: 'source_ANN' },
+      });
+      expect(text(result)).toContain(member);
+      expect(text(result)).toContain('source_ANN');
+    });
+    it.each([group, orientation, 'SI_TILTED_AVG_MISSING', 'T2M'])(
+      'stops after the first success and names numeric alternatives for %s',
+      async (parameter) => {
+        reply = () => expanded(optimal, 6);
+        const result = await compare(group, parameter);
+        failure(result, 'unsupported_parameter');
+        expect(observations()).toHaveLength(1);
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { recovery: { hint: expect.stringContaining(optimal) } } },
+        });
+        expect(text(result)).not.toContain(orientation);
+      },
+    );
+    it('checks units after the first successful expansion', async () => {
+      reply = (url) => expanded(optimal, 6, url.searchParams.get('latitude') === '41' ? 'W' : 'kW');
+      failure(await compare(group, optimal), 'unsupported_parameter');
+      expect(observations()).toHaveLength(3);
+    });
+  });
   it('sorts source annual metrics with stable ties and nulls last', async () => {
     const sites = [...locations, { latitude: 43, longitude: -120, label: 'four' }];
     reply = (url) =>
@@ -1066,24 +1142,29 @@ describe('geographic HTTP contracts', () => {
     expect(text(result)).toContain('ratio');
   });
   it('refuses merged normalized rows that exceed the combined byte budget', async () => {
+    // Two individually small profiles cross 32 MiB only after tagging each row with its site.
+    const sites = locations.slice(0, 2).map((site, i) => ({
+      ...site,
+      label: (i === 0 ? '測定所甲' : '測定所乙').repeat(30),
+    }));
+    const series: Record<string, number> = {};
     const start = Date.UTC(2001, 0, 1);
-    const series = Object.fromEntries(
-      Array.from({ length: 90_000 }, (_, i) => [
-        new Date(start + i * 3_600_000)
-          .toISOString()
-          .slice(0, 13)
-          .replaceAll('-', '')
-          .replace('T', ''),
-        i + 0.125,
-      ]),
-    );
-    reply = () => Response.json(point(series));
+    for (let day = 0; day < 1_500; day++) {
+      const date = new Date(start + day * 86_400_000)
+        .toISOString()
+        .slice(0, 10)
+        .replaceAll('-', '');
+      for (let hour = 0; hour < 24; hour++)
+        series[`${date}${String(hour).padStart(2, '0')}`] = day * 24 + hour + 0.125;
+    }
+    const body = JSON.stringify(point(series));
+    reply = () => new Response(body, { headers: { 'content-type': 'application/json' } });
     const result = await settle(
       runRaw(compareLocationsTool, {
         temporalResolution: 'hourly',
         startDate: '2001-01-01',
-        endDate: '2020-01-01',
-        locations: locations.slice(0, 2),
+        endDate: '2005-02-08',
+        locations: sites,
         selection,
       }),
     );
@@ -2227,18 +2308,18 @@ describe('geographic HTTP contracts', () => {
     expect(text(cmp)).toContain('average monthly T2M_MAX_AVG');
   });
 
-  it('refuses custom-year climatology comparison for zone/return-period codes before any site fetch', async () => {
+  it('refuses custom-year comparison for hardiness before any site fetch', async () => {
     const result = await settle(
       runRaw(compareLocationsTool, {
         locations: locations.slice(0, 2),
         startYear: 1991,
         endYear: 2020,
-        selection: { mode: 'parameters', parameters: ['T2M', 'T_ZONES'] },
+        selection: { mode: 'parameters', parameters: ['T2M', 'T_ZONES', 'H_ZONES'] },
       }),
     );
     failure(result, 'unsupported_parameter');
     expect(result.structuredContent).toMatchObject({
-      error: { data: { parameters: ['T_ZONES'] } },
+      error: { data: { parameters: ['H_ZONES'] } },
     });
     expect(observations()).toHaveLength(0);
   });
@@ -2887,7 +2968,19 @@ describe('normalize dataset_limit structured fields and lowerBound semantics (#6
     endDate: '2020-01-02',
   });
 
+  /** The bounds read the cap at call time, so a small one exercises the same boundaries. */
+  const capRows = (rows: number) =>
+    vi.spyOn(POWER_LIMITS as { rows: number }, 'rows', 'get').mockReturnValue(rows);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('caps a dataset at 250,000 rows', () => {
+    expect(POWER_LIMITS.rows).toBe(250_000);
+  });
+
   it('reports exact columns, featureRows, and assertDatasetBounds rows limits', () => {
+    capRows(1_000);
     const excessCols = Object.fromEntries(
       Array.from({ length: POWER_LIMITS.columns + 1 }, (_, i) => [`P${i}`, { '20200101': 1 }]),
     );
@@ -3017,17 +3110,15 @@ describe('normalize dataset_limit structured fields and lowerBound semantics (#6
       }
       return entries;
     };
-    /** 130,000 days (~356 years) per cell: cell 1 + cell 2 = 260,000 > 250,000. */
-    const cellSeries = makeSeries(130_000);
-    const cell = feature({ T2M: cellSeries });
-
+    capRows(1_000);
+    const cell = feature({ T2M: makeSeries(600) });
+    const collection = RegionPayloadSchema.parse({
+      type: 'FeatureCollection',
+      features: [cell, cell, cell],
+    });
     let partialErr: unknown;
     try {
-      normalizeRegion(
-        RegionPayloadSchema.parse({ type: 'FeatureCollection', features: [cell, cell, cell] }),
-        regionReq,
-        access,
-      );
+      normalizeRegion(collection, regionReq, access);
     } catch (error) {
       partialErr = error;
     }
@@ -3037,7 +3128,7 @@ describe('normalize dataset_limit structured fields and lowerBound semantics (#6
         limit: 'rows',
         unit: 'rows',
         threshold: POWER_LIMITS.rows,
-        measured: 260_000,
+        measured: 1_200,
         lowerBound: true,
       },
     });
@@ -3045,13 +3136,10 @@ describe('normalize dataset_limit structured fields and lowerBound semantics (#6
       /bounding box/i,
     );
 
+    collection.features.pop();
     let exactErr: unknown;
     try {
-      normalizeRegion(
-        RegionPayloadSchema.parse({ type: 'FeatureCollection', features: [cell, cell] }),
-        regionReq,
-        access,
-      );
+      normalizeRegion(collection, regionReq, access);
     } catch (error) {
       exactErr = error;
     }
@@ -3061,9 +3149,9 @@ describe('normalize dataset_limit structured fields and lowerBound semantics (#6
         limit: 'rows',
         unit: 'rows',
         threshold: POWER_LIMITS.rows,
-        measured: 260_000,
+        measured: 1_200,
       },
     });
     expect((exactErr as { data: Record<string, unknown> }).data.lowerBound).toBeUndefined();
-  }, 15_000);
+  });
 });

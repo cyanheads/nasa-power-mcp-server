@@ -1,4 +1,5 @@
 /** @fileoverview Data-driven response notices for UTC-only codes, all-null parameters, climatology coverage and interim sources. @module services/power/notices */
+import type { InterimAvailability } from './interim-availability.js';
 import { presetParameters } from './presets.js';
 import type { CompareRequest, ObservationRow, PowerRequest, Resolution } from './types.js';
 
@@ -62,9 +63,33 @@ export const CLIMATOLOGY_START_YEARS: ReadonlyMap<string, number> = new Map([
   ['CLRSKY_SFC_LW_UP', 1984],
   ['CLRSKY_KT', 1984],
   ['TOA_SW_DWN', 1984],
+  ['ALLSKY_SFC_LW_DWN_SD', 1984],
+  ['ALLSKY_SFC_LW_UP_MAX', 1984],
+  ['ALLSKY_SFC_LW_UP_MIN', 1984],
+  ['ALLSKY_SFC_LW_UP_SD', 1984],
+  ['ALLSKY_SFC_PAR_TOT_MAX', 1984],
+  ['ALLSKY_SFC_PAR_TOT_MIN', 1984],
+  ['ALLSKY_SFC_PAR_TOT_SD', 1984],
+  ['ALLSKY_SFC_SW_DIFF_MAX', 1984],
+  ['ALLSKY_SFC_SW_DIFF_MIN', 1984],
+  ['ALLSKY_SFC_SW_DIFF_SD', 1984],
+  ['ALLSKY_SFC_SW_UP_MAX', 1984],
+  ['ALLSKY_SFC_SW_UP_MIN', 1984],
+  ['ALLSKY_SFC_SW_UP_SD', 1984],
+  ['CLRSKY_SFC_LW_DWN_SD', 1984],
+  ['CLRSKY_SFC_LW_UP_MAX', 1984],
+  ['CLRSKY_SFC_LW_UP_MIN', 1984],
+  ['CLRSKY_SFC_LW_UP_SD', 1984],
+  ['CLRSKY_SFC_SW_DWN_SD', 1984],
+  ['CLRSKY_SFC_SW_UP_MAX', 1984],
+  ['CLRSKY_SFC_SW_UP_MIN', 1984],
+  ['CLRSKY_SFC_SW_UP_SD', 1984],
+  ['TOA_SW_DWN_MAX', 1984],
+  ['TOA_SW_DWN_MIN', 1984],
+  ['TOA_SW_DWN_SD', 1984],
   /** 1998 — IMERG precipitation (UTC). */
   ['IMERG_PRECTOT', 1998],
-  /** 2001 — CERES SYN1deg-only solar, aerosol, UV, cloud-OD and radiation-derived codes. */
+  /** 2001 — CERES SYN1deg solar, aerosol, UV, cloud-OD, precipitable water, adjusted skin temperature and derived codes. */
   ['ALLSKY_SFC_SW_DNI', 2001],
   ['ALLSKY_SFC_SW_DIRH', 2001],
   ['CLRSKY_SFC_SW_DIFF', 2001],
@@ -91,6 +116,8 @@ export const CLIMATOLOGY_START_YEARS: ReadonlyMap<string, number> = new Map([
   ['AOD_84', 2001],
   ['AOD_55_ADJ', 2001],
   ['MIDDAY_INSOL', 2001],
+  ['PW', 2001],
+  ['TS_ADJ', 2001],
   ['AIRMASS', 2001],
   ['PSH', 2001],
   ['ALLSKY_SFC_SW_DWN_MAX', 2001],
@@ -98,11 +125,70 @@ export const CLIMATOLOGY_START_YEARS: ReadonlyMap<string, number> = new Map([
   ['ALLSKY_SFC_SW_DNI_MAX', 2001],
   ['ALLSKY_SFC_SW_DNI_MIN', 2001],
   ['ALLSKY_SFC_SW_DNI_SD', 2001],
+  ['ALLSKY_KT_MAX', 2001],
+  ['ALLSKY_KT_MIN', 2001],
+  ['ALLSKY_KT_SD', 2001],
+  ['ALLSKY_SFC_LW_DWN_MAX', 2001],
+  ['ALLSKY_SFC_LW_DWN_MIN', 2001],
+  ['ALLSKY_SFC_PAR_DIFF_MAX', 2001],
+  ['ALLSKY_SFC_PAR_DIFF_MIN', 2001],
+  ['ALLSKY_SFC_PAR_DIFF_SD', 2001],
+  ['ALLSKY_SFC_PAR_DIRH_MAX', 2001],
+  ['ALLSKY_SFC_PAR_DIRH_MIN', 2001],
+  ['ALLSKY_SFC_PAR_DIRH_SD', 2001],
+  ['ALLSKY_SFC_SW_DIRH_MAX', 2001],
+  ['ALLSKY_SFC_SW_DIRH_MIN', 2001],
+  ['ALLSKY_SFC_SW_DIRH_SD', 2001],
+  ['ALLSKY_SFC_SW_DNI_MAX_RD', 2001],
+  ['ALLSKY_SFC_SW_DNI_MIN_RD', 2001],
+  ['ALLSKY_SFC_SW_DWN_MAX_RD', 2001],
+  ['ALLSKY_SFC_SW_DWN_MIN_RD', 2001],
+  ['ALLSKY_SFC_UVA_MAX', 2001],
+  ['ALLSKY_SFC_UVA_MIN', 2001],
+  ['ALLSKY_SFC_UVA_SD', 2001],
+  ['ALLSKY_SFC_UVB_MAX', 2001],
+  ['ALLSKY_SFC_UVB_MIN', 2001],
+  ['ALLSKY_SFC_UVB_SD', 2001],
+  ['ALLSKY_SFC_UV_INDEX_MAX', 2001],
+  ['ALLSKY_SFC_UV_INDEX_MIN', 2001],
+  ['ALLSKY_SFC_UV_INDEX_SD', 2001],
+  ['CLRSKY_KT_MAX', 2001],
+  ['CLRSKY_KT_MIN', 2001],
+  ['CLRSKY_KT_SD', 2001],
+  ['CLRSKY_SFC_LW_DWN_MAX', 2001],
+  ['CLRSKY_SFC_LW_DWN_MIN', 2001],
+  ['CLRSKY_SFC_PAR_DIFF_MAX', 2001],
+  ['CLRSKY_SFC_PAR_DIFF_MIN', 2001],
+  ['CLRSKY_SFC_PAR_DIFF_SD', 2001],
+  ['CLRSKY_SFC_PAR_DIRH_MAX', 2001],
+  ['CLRSKY_SFC_PAR_DIRH_MIN', 2001],
+  ['CLRSKY_SFC_PAR_DIRH_SD', 2001],
+  ['CLRSKY_SFC_PAR_TOT_MAX', 2001],
+  ['CLRSKY_SFC_PAR_TOT_MIN', 2001],
+  ['CLRSKY_SFC_PAR_TOT_SD', 2001],
+  ['CLRSKY_SFC_SW_DIFF_MAX', 2001],
+  ['CLRSKY_SFC_SW_DIFF_MIN', 2001],
+  ['CLRSKY_SFC_SW_DIFF_SD', 2001],
+  ['CLRSKY_SFC_SW_DIRH_MAX', 2001],
+  ['CLRSKY_SFC_SW_DIRH_MIN', 2001],
+  ['CLRSKY_SFC_SW_DIRH_SD', 2001],
+  ['CLRSKY_SFC_SW_DNI_MAX', 2001],
+  ['CLRSKY_SFC_SW_DNI_MIN', 2001],
+  ['CLRSKY_SFC_SW_DNI_SD', 2001],
+  ['CLRSKY_SFC_SW_DWN_MAX', 2001],
+  ['CLRSKY_SFC_SW_DWN_MIN', 2001],
+  ['MIDDAY_INSOL_MAX', 2001],
+  ['MIDDAY_INSOL_MIN', 2001],
+  ['MIDDAY_INSOL_SD', 2001],
+  ['TOA_SW_DNI_MAX', 2001],
+  ['TOA_SW_DNI_MIN', 2001],
+  ['TOA_SW_DNI_SD', 2001],
 ]);
 
 /**
- * Curated solar/radiation bases whose hour-of-day climatology codes (`<base>_00`–`<base>_23` and
- * `<base>_00_{MAX,MIN}`–`<base>_23_{MAX,MIN}`) are derived from 2001+ hourly CERES SYN1deg.
+ * Curated solar, radiation, solar-geometry and adjusted-skin-temperature bases whose hour-of-day
+ * climatology codes (`<base>_00`–`<base>_23` and `<base>_00_{MAX,MIN}`–`<base>_23_{MAX,MIN}`)
+ * start with hourly CERES SYN1deg in 2001.
  * Meteorology hour-of-day codes (such as `T2M_00`–`T2M_23`) use 1981 MERRA-2 and are excluded.
  */
 const SOLAR_HOUR_OF_DAY_BASES: ReadonlySet<string> = new Set([
@@ -133,6 +219,9 @@ const SOLAR_HOUR_OF_DAY_BASES: ReadonlySet<string> = new Set([
   'CLRSKY_SFC_SW_DNI',
   'CLRSKY_SFC_SW_DWN',
   'CLRSKY_SFC_SW_UP',
+  'SG_SAA',
+  'SG_SZA',
+  'TS_ADJ',
 ]);
 
 const HOUR_SUFFIX = /^(?:[01]\d|2[0-3])$/;
@@ -153,6 +242,8 @@ export function climatologyStartYear(code: string): number | undefined {
   const exact = CLIMATOLOGY_START_YEARS.get(code);
   if (exact !== undefined) return exact;
   if (code.startsWith('SI_TILTED_') || code.startsWith('SI_TRACKER_')) return 2001;
+  /** Consecutive-day storage sizing, such as SOLAR_DEFICITS_CONSEC_07, sums daily solar data. */
+  if (code.includes('_CONSEC_') || code === 'MAX_SOLAR_DEFICIT') return 1984;
   const base = solarHourOfDayBase(code);
   if (base !== undefined && SOLAR_HOUR_OF_DAY_BASES.has(base)) return 2001;
   return undefined;
@@ -163,6 +254,8 @@ export type NoticeableDataset = {
   request: {
     temporalResolution: Resolution;
     timeStandard: 'LST' | 'UTC';
+    startDate?: string | undefined;
+    endDate?: string | undefined;
     parameter?: string | undefined;
     selection?: PowerRequest['selection'] | undefined;
     siteElevation?: number | undefined;
@@ -170,7 +263,7 @@ export type NoticeableDataset = {
     startYear?: number | undefined;
     endYear?: number | undefined;
   };
-  metadata: { sources?: readonly string[] | undefined };
+  metadata: { sources?: readonly string[] | undefined; zonesEndpointUrl?: string | undefined };
   parameters: readonly { code: string }[];
   expansions: Readonly<Record<string, readonly string[]>>;
   omittedParameters: readonly { code: string }[];
@@ -182,6 +275,8 @@ export type NoticeableComparison = {
   request: {
     temporalResolution: Resolution;
     timeStandard: 'LST' | 'UTC';
+    startDate?: string | undefined;
+    endDate?: string | undefined;
     selection?: CompareRequest['selection'] | undefined;
     siteElevation?: number | undefined;
     windElevation?: number | undefined;
@@ -190,7 +285,7 @@ export type NoticeableComparison = {
   };
   locations: readonly {
     locationId?: string | undefined;
-    metadata: { sources?: readonly string[] | undefined };
+    metadata: NoticeableDataset['metadata'];
     parameters: readonly { code: string }[];
     expansions: Readonly<Record<string, readonly string[]>>;
     omittedParameters: readonly { code: string }[];
@@ -224,12 +319,21 @@ export function utcOnlySearchNotice(
     : `${codes.join(', ')} are served only in UTC; set timeStandard to "UTC" when requesting them.`;
 }
 
+const GEOSIT_NOTICE =
+  "Part of this window comes from GEOSIT, NASA's near-real-time meteorology. NASA overwrites these values when MERRA-2 arrives, so the newest values can change.";
+const FLASHFLUX_NOTICE =
+  "Part of this window comes from FLASHFLUX, NASA's interim solar source, which is not climate quality and is replaced when CERES SYN1deg arrives.";
+
 /**
  * Notice when response `sources` include NASA POWER's interim GEOSIT or FLASHFLUX datasets
  * (case-insensitive). Returns undefined for finalized sources such as MERRA2, SYN1DEG, SRB,
  * IMERG, TEMPO or POWER.
  */
-export function interimSourcesNotice(sources: readonly string[] | undefined): string | undefined {
+export function interimSourcesNotice(
+  sources: readonly string[] | undefined,
+  request?: NoticeableDataset['request'],
+  availability?: InterimAvailability,
+): string | undefined {
   if (!sources?.length) return undefined;
   let hasGeosit = false;
   let hasFlashflux = false;
@@ -238,12 +342,46 @@ export function interimSourcesNotice(sources: readonly string[] | undefined): st
     if (normalized === 'GEOSIT') hasGeosit = true;
     else if (normalized === 'FLASHFLUX') hasFlashflux = true;
   }
+  if (availability && request?.startDate && request.endDate) {
+    const { startDate, endDate, timeStandard, temporalResolution } = request;
+    const daily = temporalResolution === 'daily';
+    const offset = timeStandard === 'UTC' ? 2 : 1;
+    function boundary(last?: string, through?: string): string | undefined {
+      if (!last) return undefined;
+      const first = new Date(Date.parse(last) + offset * 86_400_000).toISOString().slice(0, 10);
+      if (first <= last || first > endDate || (through && (through <= last || through < startDate)))
+        return undefined;
+      return first < startDate ? `${first}, before this window` : first;
+    }
+    const geosit =
+      hasGeosit && (daily || temporalResolution === 'hourly')
+        ? boundary(availability.merra2?.last, availability.geosit?.last)
+        : undefined;
+    const flashflux =
+      hasFlashflux && daily && timeStandard === 'LST'
+        ? boundary(availability.syn1deg?.last, availability.flashflux?.last)
+        : undefined;
+    if (geosit || flashflux) {
+      const notices: string[] = [];
+      if (hasGeosit)
+        notices.push(
+          geosit
+            ? `GEOSIT coverage begins ${geosit} (${timeStandard}). NASA replaces this provisional near-real-time meteorology when MERRA-2 arrives, so the newest values can change.`
+            : GEOSIT_NOTICE,
+        );
+      if (hasFlashflux)
+        notices.push(
+          flashflux
+            ? `FLASHFLUX coverage begins ${flashflux} (LST). This interim solar source is not climate quality and is replaced when CERES SYN1deg arrives.`
+            : FLASHFLUX_NOTICE,
+        );
+      return notices.join(' ');
+    }
+  }
   if (hasGeosit && hasFlashflux)
     return 'Part of this window comes from interim sources: GEOSIT (near-real-time meteorology, overwritten when MERRA-2 arrives) and FLASHFLUX (interim solar, not climate quality, replaced when CERES SYN1deg arrives), so the newest values can change.';
-  if (hasGeosit)
-    return "Part of this window comes from GEOSIT, NASA's near-real-time meteorology. NASA overwrites these values when MERRA-2 arrives, so the newest values can change.";
-  if (hasFlashflux)
-    return "Part of this window comes from FLASHFLUX, NASA's interim solar source, which is not climate quality and is replaced when CERES SYN1deg arrives.";
+  if (hasGeosit) return GEOSIT_NOTICE;
+  if (hasFlashflux) return FLASHFLUX_NOTICE;
   return undefined;
 }
 
@@ -385,12 +523,35 @@ function partialClimatologyCoverageNotice(
   return `Requested climatology window ${request.startYear}–${request.endYear} starts before source coverage for ${joinClauses(clauses)}; returned values cover fewer years than the requested window.`;
 }
 
+/** Daily codes for which LST can extend a UTC series into provisional solar coverage. */
+export const INTERIM_SOLAR: ReadonlySet<string> = new Set([
+  'ALLSKY_SFC_SW_DWN',
+  'CLRSKY_SFC_SW_DWN',
+  'TOA_SW_DWN',
+  'ALLSKY_SFC_LW_DWN',
+  'CLRSKY_SFC_LW_DWN',
+]);
+
+/** Region rows are grouped by cell, comparisons by site. Either can end with an earlier date. */
+function solarTail(code: string, rows: readonly ObservationRow[]): string | undefined {
+  let latest = '';
+  let valid = '';
+  for (const row of rows) {
+    if (!row.date || row[code] === undefined) continue;
+    if (row.date > latest) latest = row.date;
+    if (row[code] !== null && row.date > valid) valid = row.date;
+  }
+  if (latest < '1984-01-01' || latest === valid) return undefined;
+  return valid ? `${code} (last valid UTC date ${valid})` : `${code} (no valid UTC date returned)`;
+}
+
 function buildDataNotices(
   request: NoticeableDataset['request'],
   logicalParameters: readonly LogicalParameter[],
   sites: NoticeableComparison['locations'],
   rows: readonly ObservationRow[],
   sources: readonly string[] | undefined,
+  availability?: InterimAvailability,
 ): string | undefined {
   const order = preferredParameterOrder(request);
   const sorted = logicalParameters.toSorted((left, right) => {
@@ -401,7 +562,19 @@ function buildDataNotices(
 
   const utcOnlyNull: string[] = [];
   const otherAllNull: string[] = [];
+  const solarGaps: string[] = [];
   for (const param of sorted) {
+    if (
+      request.temporalResolution === 'daily' &&
+      request.timeStandard === 'UTC' &&
+      INTERIM_SOLAR.has(param.code)
+    ) {
+      const gap = solarTail(param.code, rows);
+      if (gap) {
+        solarGaps.push(gap);
+        continue;
+      }
+    }
     if (hasAnyValidValue(rows, param.columns)) continue;
     if (
       request.timeStandard === 'LST' &&
@@ -435,9 +608,17 @@ function buildDataNotices(
       : '';
     parts.push(`${base}${floorHint}`);
   }
+  if (solarGaps.length)
+    parts.push(
+      `Daily solar data ends in missing values for ${joinClauses(solarGaps)}. For recent dates, retry these codes separately with timeStandard set to "LST". Interim FLASHFLUX values may be available there even when missing under UTC.`,
+    );
+  if (sites.some((site) => site.metadata.zonesEndpointUrl))
+    parts.push(
+      'Thermal zones come from the POWER Zones API for these years and can differ from precomputed climatology over the same years. Compare custom windows using the same source.',
+    );
   const partialCoverage = partialClimatologyCoverageNotice(request, sites, rows, order);
   if (partialCoverage) parts.push(partialCoverage);
-  const interim = interimSourcesNotice(sources);
+  const interim = interimSourcesNotice(sources, request, availability);
   if (interim) parts.push(interim);
   return parts.length ? parts.join(' ') : undefined;
 }
@@ -446,6 +627,7 @@ function collectNotices(
   request: NoticeableDataset['request'],
   sites: NoticeableComparison['locations'],
   rows: readonly ObservationRow[],
+  availability?: InterimAvailability,
 ): string | undefined {
   const mergedExpansions = new Map<string, Set<string>>();
   const expandedMembers = new Set<string>();
@@ -480,7 +662,7 @@ function collectNotices(
     if (!expandedMembers.has(code)) logical.push({ code, columns: [code] });
   }
 
-  return buildDataNotices(request, logical, sites, rows, sources);
+  return buildDataNotices(request, logical, sites, rows, sources, availability);
 }
 
 /**
@@ -488,8 +670,11 @@ function collectNotices(
  * and UTC IMERG/TEMPO coverage hints, explicit climatology partial coverage, and interim
  * GEOSIT/FLASHFLUX sources) for a complete un-sliced point or regional dataset.
  */
-export function datasetNotices(dataset: NoticeableDataset): string | undefined {
-  return collectNotices(dataset.request, [dataset], dataset.rows);
+export function datasetNotices(
+  dataset: NoticeableDataset,
+  availability?: InterimAvailability,
+): string | undefined {
+  return collectNotices(dataset.request, [dataset], dataset.rows, availability);
 }
 
 /**
@@ -498,7 +683,10 @@ export function datasetNotices(dataset: NoticeableDataset): string | undefined {
  * climatology partial coverage names each affected locationId, and interim sources are unioned
  * across all successful sites.
  */
-export function comparisonNotices(comparison: NoticeableComparison): string | undefined {
+export function comparisonNotices(
+  comparison: NoticeableComparison,
+  availability?: InterimAvailability,
+): string | undefined {
   if (!comparison.locations.length) return undefined;
-  return collectNotices(comparison.request, comparison.locations, comparison.rows);
+  return collectNotices(comparison.request, comparison.locations, comparison.rows, availability);
 }

@@ -142,6 +142,23 @@ export function fakePower(
       requests.push(url);
       return designConditions(url.searchParams);
     }
+    if (url.pathname === '/api/application/zones/point') {
+      requests.push(url);
+      const { searchParams } = url;
+      return Response.json({
+        type: 'Feature',
+        geometry: {
+          type: 'Point',
+          coordinates: [
+            Number(searchParams.get('longitude')),
+            Number(searchParams.get('latitude')),
+          ],
+        },
+        properties: { parameter: { T_ZONES: 4, TM_ZONES: 43 } },
+        header: { api: { name: 'POWER Zones API' }, fill_value: -999 },
+        parameters: { T_ZONES: { units: 'Zones' }, TM_ZONES: { units: 'Zones' } },
+      });
+    }
     if (url.pathname.endsWith('/parameters'))
       return Response.json(dictionary(url.searchParams.get('temporal') ?? ''));
     if (url.pathname.endsWith('/configuration')) return Response.json({});

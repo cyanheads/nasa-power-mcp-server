@@ -35,6 +35,13 @@ const SHAPES: ReadonlyArray<readonly [string, (n: number) => string]> = [
 ];
 
 const ALIAS_DICTIONARY = {
+  GWETTOP: { name: 'Surface Soil Wetness' },
+  GWETROOT: { name: 'Root Zone Soil Wetness' },
+  GWETPROF: { name: 'Profile Soil Wetness' },
+  T2M_MAX: { name: 'Temperature at 2 Meters Maximum' },
+  T2M_MAX_AVG: { name: 'Temperature at 2 Meters Maximum Average' },
+  T2M_MIN: { name: 'Temperature at 2 Meters Minimum' },
+  T2M_MIN_AVG: { name: 'Temperature at 2 Meters Minimum Average' },
   PRECTOTCORR: {
     name: 'Precipitation Corrected',
     definition:
@@ -75,6 +82,8 @@ const ALIAS_SHAPES: ReadonlyArray<readonly [string, (n: number) => string]> = [
   ['repeated_phrase_plus_nonmatching', (n) => `${'cloud cover '.repeat(n)}hourly`],
   ['unmatched_phrase_prefix', (n) => `${'cloud '.repeat(n)}cover`],
   ['alias_plus_matching_tokens', (n) => `rain ${'total '.repeat(n)}`],
+  ['repeated_soil_layer', (n) => `${'soil moisture '.repeat(n)}1 m`],
+  ['repeated_temperature_prefix', (n) => `${'high '.repeat(n)}temperature`],
 ];
 
 describe('nasa_power_search_parameters normalization linear-time scaling (#54)', () => {

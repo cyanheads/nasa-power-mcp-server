@@ -53,7 +53,8 @@ export async function presentPoint(
     });
     const callCtx = { ...producerCtx, signal: budget.signal };
     const dataset = await power.point(normalized, callCtx, budget);
-    const dataNotice = composeNotices(aliasNotice, datasetNotices(dataset));
+    const availability = await power.interimAvailability(normalized, [dataset], callCtx, budget);
+    const dataNotice = composeNotices(aliasNotice, datasetNotices(dataset, availability));
     return canvas.presentPoint(
       dataset,
       canvasId,

@@ -12,6 +12,7 @@ import {
 import { sharedGridCells } from '@/services/canvas/inline-split.js';
 import { estimateComparisonBytes } from '@/services/canvas/producer-estimate.js';
 import {
+  aliasMembership,
   type CompareRequest,
   ComparisonLocationSchema,
   comparisonNotices,
@@ -35,6 +36,10 @@ import {
   resolveAliasedParameter,
   rewriteAliasedParameters,
 } from '@/services/power/unserved-parameters.js';
+import { isMixedZoneRequest } from '@/services/power/zones.js';
+
+/** Time kept after the last fetch to assemble and present the sites that finished. */
+const PRESENTATION_RESERVE_MS = 2_000;
 
 const IdentitySchema = z.object({
   locationId: z.string().describe('Stable identity assigned by input position'),
@@ -198,6 +203,7 @@ export async function presentComparison(
   return canvas.withProducer(estimateComparisonBytes(compared), ctx, async (producerCtx, lease) => {
     const power = getPowerService();
     const budget = power.createCallBudget(producerCtx, true, {
+      mixedZoneSites: isMixedZoneRequest(compared) ? compared.locations.length : 0,
       deadlineMs: lease.remainingMs(),
       onHeldBytes: lease.bodyBytes,
     });
@@ -211,7 +217,9 @@ export async function presentComparison(
       longitude: location.longitude,
     });
     await power.validateRequest(pointRequest(first), callCtx, budget);
-    if (sort && !requestedParameters(pointRequest(first)).includes(sort.parameter))
+    const selected = requestedParameters(pointRequest(first));
+    const hasGroups = sort && selected.some((code) => aliasMembership(code));
+    if (sort && !hasGroups && !selected.includes(sort.parameter))
       throw powerError(
         'unsupported_parameter',
         'Sort parameter must be selected in the scientific request.',
@@ -226,15 +234,33 @@ export async function presentComparison(
     const matches = new Map<string, Map<string, string[]>>();
     let rowBytes = 2;
     let stopped: McpError | undefined;
+    const fetching = power.boxBudget(
+      budget,
+      Math.max(1, lease.remainingMs() - PRESENTATION_RESERVE_MS),
+    );
     for (const [index, location] of inputs.entries()) {
       callCtx.signal.throwIfAborted();
       const identity = { locationId: `location_${index + 1}`, ...location };
       let dataset: PowerDataset;
       try {
         if (stopped) throw stopped;
-        dataset = await power.point(pointRequest(location), callCtx, budget);
-      } catch (error) {
+        dataset = await power.point(pointRequest(location), callCtx, fetching);
+      } catch (cause) {
         callCtx.signal.throwIfAborted();
+        /** Only fetching ran out of time: the finished sites still ship, and the rest are named. */
+        if (!stopped && power.outOfTime(fetching))
+          stopped = new McpError(
+            JsonRpcErrorCode.Timeout,
+            'The call deadline left no time to fetch this location.',
+            {
+              reason: 'call_deadline',
+              recovery: {
+                hint: 'Repeat this call with the same arguments within 10 minutes. Locations already fetched are cached, so it continues with the ones that are missing.',
+              },
+            },
+            { cause },
+          );
+        const error = stopped ?? cause;
         if (!(error instanceof McpError)) throw error;
         if (error.data?.reason === 'dataset_limit') throw error;
         if (error.code === JsonRpcErrorCode.RequestCancelled) throw error;
@@ -258,6 +284,32 @@ export async function presentComparison(
               : 'Retry this location with nasa_power_compare_locations after checking nasa_power_list_reference coverage.',
         });
         continue;
+      }
+      /** A group's sortable columns are known only after POWER expands it. Do not accept
+       * unrelated columns returned alongside a request, even if their units are numeric. */
+      if (sort && hasGroups && !locations.length) {
+        const candidates = new Set(
+          selected.flatMap((code) =>
+            aliasMembership(code) ? (dataset.expansions[code] ?? []) : [code],
+          ),
+        );
+        const numeric = dataset.parameters
+          .filter(
+            (p) => candidates.has(p.code) && p.valueKind === 'number' && p.units !== undefined,
+          )
+          .map((p) => p.code);
+        if (!numeric.includes(sort.parameter))
+          throw powerError(
+            'unsupported_parameter',
+            'Sort requires a selected numeric column with known units at the first successful site.',
+            {
+              recovery: {
+                hint: numeric.length
+                  ? `Set sort.parameter to one of the returned numeric columns: ${numeric.join(', ')}.`
+                  : 'Omit sort or select a numeric parameter with known units.',
+              },
+            },
+          );
       }
       for (const parameter of dataset.parameters) {
         parameters.set(parameter.code, parameter);
@@ -388,7 +440,10 @@ export async function presentComparison(
     callCtx.signal.throwIfAborted();
     const dataNotice = composeNotices(
       aliasNotice,
-      comparisonNotices({ request: compared, locations, rows }),
+      comparisonNotices(
+        { request: compared, locations, rows },
+        await power.interimAvailability(compared, locations, callCtx, budget),
+      ),
     );
     const notice = composeNotices(deferralNotice, dataNotice);
     return canvas.presentComparison(
