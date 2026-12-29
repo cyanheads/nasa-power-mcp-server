@@ -1,6 +1,6 @@
 # nasa-power-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 14:32:02
+Generated on: 2026-12-29 18:00:52
 
 ```text
 nasa-power-mcp-server/
@@ -31,6 +31,7 @@ nasa-power-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   └── design.md

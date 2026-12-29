@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-29
+
+Station comparisons against ground observations, climate zones, custom-year thermal zones, more parameter search help, and fixes to comparison sorting, deadlines and data notices.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-27 · ⚠️ Breaking
 
 Opt-in compact split plans and provenance, everyday search aliases, coverage and SQL paging notices, and stricter SQL checks.
